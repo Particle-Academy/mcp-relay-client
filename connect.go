@@ -64,7 +64,7 @@ func setting(name string, fallback, smallest int) int {
 	if raw == "" {
 		return fallback
 	}
-	n, err := strconv.ParseUint(raw, 10, 32)
+	n, err := strconv.ParseUint(raw, 10, 31)
 	if err != nil || len(raw) > 9 || int(n) < smallest {
 		die(fmt.Sprintf("%s must be a whole number from %d to 999999999, not '%s'", name, smallest, raw))
 	}
