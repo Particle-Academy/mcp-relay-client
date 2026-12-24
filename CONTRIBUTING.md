@@ -32,6 +32,22 @@ Adding a language means adding a row to that script, never a second table. A
 change to endpoint resolution (relay path, the `poll` leg, token handling) has
 to land in all five implementations and in the table together.
 
+## Sending, in the four single-file clients
+
+`tests/relay-busy.test.ts` runs `connect.sh`, `.py`, `.ts` and `.go` as real
+processes against a fake relay. A change to sending lands in all four together.
+
+- Only HTTP 503 with the body `{"error":"relay_busy"}` may be resent. HTTP
+  libraries resend on their own: a followed redirect or curl's `--retry` is a
+  second delivery, so all four turn those off.
+- Each client opens the receive stream and waits for its response headers before
+  the first POST.
+- Never print a URL in an error. It carries the token.
+- `src/index.ts` (the npx CLI) does not share this behaviour yet.
+
+`README.md` links to the raw files on `main`, so merging a change to a
+`connect.*` file ships it without a tag.
+
 ## Changelog
 
 Update `CHANGELOG.md` (`[Unreleased]`) in the same commit as the change.

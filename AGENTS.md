@@ -49,9 +49,19 @@ served by `@particle-academy/agent-integrations`.
   all flow through.
 - **Environment / flags:** `MCP_TOKEN` / `--token`, `MCP_RELAY_PATH` /
   `--relay` (default `agent-relay`), `MCP_INSECURE` / `--insecure`.
+- **Single-file clients only:** `MCP_SEND_ATTEMPTS` (5), `MCP_RETRY_BASE_MS`
+  (500), `MCP_RETRY_MAX_MS` (10000), `MCP_SEND_TIMEOUT_MS` (30000),
+  `MCP_OPEN_TIMEOUT_MS` (10000).
 
 ## Traps
 
+- **A failed call may still have run.** The single-file clients resend only
+  after HTTP 503 `{"error":"relay_busy"}`. Any other failure exits 1 with a
+  JSON-RPC error on stdout (code `-32000`). If its `error.data.outcome` is
+  `unknown`, read the page's state before calling again; if it is
+  `not_accepted`, the call did not run.
+- **The error's id is the id of the frame that failed.** A failed `initialize`
+  comes back as id 1, and your own request was never sent.
 - **The token is the only gate.** Both relay endpoints are token-gated, so a
   URL carrying `token=` grants access to the live session. Treat it as a
   credential.

@@ -17,6 +17,16 @@
 // key") may be in it (?token=… / ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+//
+// Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
+// one answer that means it was not accepted. Any other failure is reported and
+// never resent, because a tool call must not run twice.
+//
+//	MCP_SEND_ATTEMPTS=5        tries per frame, the first included
+//	MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
+//	MCP_RETRY_MAX_MS=10000     longest wait; a Retry-After above it ends the tries
+//	MCP_SEND_TIMEOUT_MS=30000  how long one POST may take
+//	MCP_OPEN_TIMEOUT_MS=10000  how long to wait for the receive stream to open
 package main
 
 import (
@@ -24,10 +34,13 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +57,59 @@ func relayPath() string {
 	}
 	return "agent-relay"
 }
+
+// setting reads a whole number from an env var, or dies naming it.
+func setting(name string, fallback, smallest int) int {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || len(raw) > 9 || int(n) < smallest {
+		die(fmt.Sprintf("%s must be a whole number from %d to 999999999, not '%s'", name, smallest, raw))
+	}
+	return int(n)
+}
+
+// retryAfterMs is the wait a Retry-After header asks for; 0 when there is none
+// we can read.
+func retryAfterMs(value string) int {
+	value = strings.TrimSpace(value)
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n > 999999999 {
+			n = 999999999
+		}
+		return n * 1000
+	}
+	at, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	return int(max(0, time.Until(at).Milliseconds()))
+}
+
+func hint(status int) string {
+	switch status {
+	case 401, 403:
+		return "the relay rejected the token; the session link may have expired"
+	case 404:
+		return "no such session; check the session id in the link"
+	}
+	return ""
+}
+
+// reasonOf drops the *url.Error wrapper, whose text carries the URL and with it
+// the token.
+func reasonOf(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err.Error()
+	}
+	return err.Error()
+}
+
+const unknown = "Whether it was accepted is unknown, so it was not sent again."
 
 func endpoints(raw string) (session, inbox, events, poll string) {
 	u, err := url.Parse(raw)
@@ -104,10 +170,14 @@ type frame map[string]any
 
 type relay struct {
 	inbox, events string
-	client        *http.Client
+	client        *http.Client // the receive stream: no timeout
+	sender        *http.Client // one POST at a time
 	mu            sync.Mutex
 	responses     map[any]frame
 	watch         bool
+	opened        chan error // one value: nil once the stream is open
+
+	attempts, retryBaseMs, retryMaxMs, sendTimeoutMs, openTimeoutMs int
 }
 
 func newRelay(inbox, events string) *relay {
@@ -115,15 +185,40 @@ func newRelay(inbox, events string) *relay {
 	if os.Getenv("MCP_INSECURE") != "" {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
-	return &relay{inbox: inbox, events: events, client: &http.Client{Transport: tr}, responses: map[any]frame{}}
+	r := &relay{
+		inbox: inbox, events: events, client: &http.Client{Transport: tr}, responses: map[any]frame{},
+		opened:        make(chan error, 1),
+		attempts:      setting("MCP_SEND_ATTEMPTS", 5, 1),
+		retryBaseMs:   setting("MCP_RETRY_BASE_MS", 500, 0),
+		retryMaxMs:    setting("MCP_RETRY_MAX_MS", 10000, 0),
+		sendTimeoutMs: setting("MCP_SEND_TIMEOUT_MS", 30000, 1),
+		openTimeoutMs: setting("MCP_OPEN_TIMEOUT_MS", 10000, 0),
+	}
+	r.sender = &http.Client{
+		Transport: tr,
+		Timeout:   time.Duration(r.sendTimeoutMs) * time.Millisecond,
+		// Following a redirect would send the frame a second time.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return r
 }
 
 func (r *relay) readSSE() {
 	resp, err := r.client.Get(r.events)
 	if err != nil {
-		die("sse connect: " + err.Error())
+		r.opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err))
+		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		err := fmt.Errorf("the relay refused the event stream (HTTP %d)", resp.StatusCode)
+		if why := hint(resp.StatusCode); why != "" {
+			err = fmt.Errorf("%w: %s", err, why)
+		}
+		r.opened <- err
+		return
+	}
+	r.opened <- nil
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 1024*1024), 8*1024*1024)
 	for sc.Scan() {
@@ -156,13 +251,97 @@ func normID(id any) any {
 	return fmt.Sprintf("%v", id)
 }
 
+// waitOpen returns once the receive stream is open: a relay that does not hold
+// frames for a late subscriber would drop the reply.
+func (r *relay) waitOpen() {
+	began := time.Now()
+	time.Sleep(1 * time.Second) // let the subscription register (pings host: peer_joined)
+	select {
+	case err := <-r.opened:
+		if err != nil {
+			die(err.Error() + ". Nothing was sent.")
+		}
+	case <-time.After(time.Duration(r.openTimeoutMs)*time.Millisecond - time.Since(began)):
+		fmt.Fprintf(os.Stderr, "warning: the event stream has not opened after %d ms; sending anyway, but the reply may be missed.\n", time.Since(began).Milliseconds())
+	}
+}
+
+// fail reports a frame that did not get through, twice: on stderr for a person,
+// and on stdout as the JSON-RPC error of a request that has an id. It exits.
+func fail(f frame, reason string, status, attempts int, outcome, message, detail string) {
+	if method, ok := f["method"].(string); ok && f["id"] != nil {
+		data := frame{"reason": reason, "method": method, "attempts": attempts, "outcome": outcome}
+		if status != 0 {
+			data["status"] = status
+		}
+		out, _ := json.MarshalIndent(frame{"jsonrpc": "2.0", "id": f["id"],
+			"error": frame{"code": -32000, "message": message, "data": data}}, "", "  ")
+		fmt.Println(string(out))
+	}
+	if detail != "" {
+		message += " (" + detail + ")"
+	}
+	die(message)
+}
+
+// post sends one frame, or reports why not and exits. It returns once the relay
+// has accepted it, so the frames of one run always go out in order.
 func (r *relay) post(f frame) {
 	b, _ := json.Marshal(f)
-	resp, err := r.client.Post(r.inbox, "application/json", bytes.NewReader(b))
-	if err != nil {
-		die("post: " + err.Error())
+	method, _ := f["method"].(string)
+	if method == "" {
+		method = "the frame"
 	}
-	resp.Body.Close()
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequest(http.MethodPost, r.inbox, bytes.NewReader(b))
+		if err != nil {
+			die("bad relay url")
+		}
+		req.Header.Set("content-type", "application/json")
+		// A fresh connection each time: a reused one can die under the POST and
+		// turn a frame that was never sent into an unknown outcome.
+		req.Close = true
+		resp, err := r.sender.Do(req)
+		if err != nil {
+			var ue *url.Error
+			if errors.As(err, &ue) && ue.Timeout() {
+				fail(f, "timeout", 0, attempt, "unknown", fmt.Sprintf("no answer to %s within %d ms. %s", method, r.sendTimeoutMs, unknown), "")
+			}
+			fail(f, "network", 0, attempt, "unknown", fmt.Sprintf("the connection failed while sending %s. %s", method, unknown), reasonOf(err))
+		}
+		status := resp.StatusCode
+		if status/100 == 2 {
+			resp.Body.Close()
+			return
+		}
+
+		// A body that is cut off or is not JSON cannot count as relay_busy.
+		var answer struct {
+			Error any `json:"error"`
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
+		resp.Body.Close()
+		busy := status == 503 && readErr == nil && json.Unmarshal(body, &answer) == nil && answer.Error == "relay_busy"
+		if !busy {
+			if status/100 == 4 && status != 408 {
+				fail(f, "rejected", status, attempt, "not_accepted", fmt.Sprintf("the relay refused %s with HTTP %d. It was not accepted.", method, status), hint(status))
+			}
+			fail(f, "rejected", status, attempt, "unknown", fmt.Sprintf("the relay answered %s with HTTP %d. %s", method, status, unknown), "")
+		}
+
+		detail := ""
+		if attempt < r.attempts {
+			asked := retryAfterMs(resp.Header.Get("Retry-After"))
+			if asked <= r.retryMaxMs {
+				wait := max(asked, min(r.retryBaseMs<<min(attempt-1, 30), r.retryMaxMs))
+				fmt.Fprintf(os.Stderr, "note: the relay is busy; sending %s again in %d ms (attempt %d of %d).\n", method, wait, attempt+1, r.attempts)
+				time.Sleep(time.Duration(wait) * time.Millisecond)
+				continue
+			}
+			detail = fmt.Sprintf("it asked for a wait of %d ms, above MCP_RETRY_MAX_MS", asked)
+		}
+		fail(f, "relay_busy", status, attempt, "not_accepted", fmt.Sprintf("the relay is busy and did not accept %s (attempts: %d). It is safe to send it again.", method, attempt), detail)
+	}
 }
 
 func (r *relay) await(id any, timeout time.Duration) frame {
@@ -206,11 +385,14 @@ func main() {
 		r.watch = true
 		fmt.Fprintln(os.Stderr, "# watching (Ctrl-C to stop)")
 		r.readSSE()
+		if err := <-r.opened; err != nil {
+			die(err.Error())
+		}
 		return
 	}
 
 	go r.readSSE()
-	time.Sleep(1 * time.Second) // let SSE subscribe (pings host: peer_joined)
+	r.waitOpen()
 
 	r.post(frame{"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": frame{"protocolVersion": "2025-11-25", "capabilities": frame{},

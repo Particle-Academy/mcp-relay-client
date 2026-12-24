@@ -112,6 +112,50 @@ bash connect.sh "$URL" call whiteboard_add_sticky '{"x":300,"y":200,"text":"hell
 | `MCP_RELAY_PATH` | `--relay <path>` | `agent-relay` | Relay mount path (apps that mount it elsewhere; `whiteboard-share` is a back-compat alias). |
 | `MCP_INSECURE` | `--insecure` | unset | Skip TLS verification (self-signed certs / local dev only). |
 
+The single-file clients (`connect.sh`, `.py`, `.ts`, `.go`) also read these. All
+are whole numbers. The npx CLI does not use them yet.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `MCP_SEND_ATTEMPTS` | `5` | Tries per frame when the relay is busy, the first included. |
+| `MCP_RETRY_BASE_MS` | `500` | First wait between tries; it doubles each time. A longer `Retry-After` wins. |
+| `MCP_RETRY_MAX_MS` | `10000` | Longest wait. A `Retry-After` above it ends the tries. |
+| `MCP_SEND_TIMEOUT_MS` | `30000` | How long one POST may go unanswered. |
+| `MCP_OPEN_TIMEOUT_MS` | `10000` | How long to wait for the receive stream to open before sending anyway. |
+
+## When a frame is not accepted
+
+The single-file clients send a frame again after exactly one answer: HTTP 503
+with the body `{"error":"relay_busy"}`, which means the relay did not take it.
+Frames go out one at a time, so a later frame never overtakes a busy one.
+
+Every other failure is reported and **never resent**, because the frame may have
+been delivered and a tool call must not run twice. The client prints the reason
+on stderr, exits 1, and for a request with an id prints a JSON-RPC error on
+stdout:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "error": {
+    "code": -32000,
+    "message": "the relay answered tools/call with HTTP 502. Whether it was accepted is unknown, so it was not sent again.",
+    "data": { "reason": "rejected", "method": "tools/call", "status": 502, "attempts": 1, "outcome": "unknown" }
+  }
+}
+```
+
+| `reason` | `outcome` | Meaning |
+|---|---|---|
+| `relay_busy` | `not_accepted` | Still busy after the last try. Safe to send again. |
+| `rejected` | `not_accepted` | Another 4xx, such as a bad token (401) or an ended session (404). |
+| `rejected` | `unknown` | A redirect, 408 or 5xx. |
+| `network` | `unknown` | The connection failed. |
+| `timeout` | `unknown` | No answer within `MCP_SEND_TIMEOUT_MS`. |
+
+When the outcome is `unknown`, look at the page's state before calling again.
+
 ## How it works
 
 The relay is two HTTP endpoints, both token-gated:

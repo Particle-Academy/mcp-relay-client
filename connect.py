@@ -21,13 +21,27 @@ may be in it (?token=… or ?key=…) or supplied via MCP_TOKEN. Forms:
   https://host/agent-relay/ABC/inbox?token=XYZ
 
 Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+
+Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
+one answer that means it was not accepted. Any other failure is reported and
+never resent, because a tool call must not run twice.
+  MCP_SEND_ATTEMPTS=5        tries per frame, the first included
+  MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
+  MCP_RETRY_MAX_MS=10000     longest wait; a Retry-After above it ends the tries
+  MCP_SEND_TIMEOUT_MS=30000  how long the relay may stay silent on one POST
+  MCP_OPEN_TIMEOUT_MS=10000  how long to wait for the receive stream to open
 """
+import email.utils
+import http.client
 import json
 import os
+import re
+import socket
 import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -39,6 +53,55 @@ SSL_CTX = ssl._create_unverified_context() if INSECURE else None
 def die(msg):
     sys.stderr.write("error: " + msg + "\n")
     sys.exit(1)
+
+
+def setting(name, default, smallest):
+    raw = os.environ.get(name) or str(default)
+    if not re.fullmatch("[0-9]{1,9}", raw) or int(raw) < smallest:
+        die("%s must be a whole number from %d to 999999999, not '%s'" % (name, smallest, raw))
+    return int(raw)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Following a redirect would send the frame a second time."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def retry_after_ms(value):
+    """The wait a Retry-After header asks for; 0 when there is none we can read."""
+    value = (value or "").strip()
+    if re.fullmatch("[0-9]+", value):
+        return int(value) * 1000
+    try:
+        at = email.utils.parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0
+    return max(0, int((at - time.time()) * 1000))
+
+
+def is_busy(body):
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("error") == "relay_busy"
+
+
+def is_timeout(err):
+    return isinstance(err, socket.timeout) or isinstance(getattr(err, "reason", None), socket.timeout)
+
+
+def hint(status):
+    if status in (401, 403):
+        return "the relay rejected the token; the session link may have expired"
+    if status == 404:
+        return "no such session; check the session id in the link"
+    return ""
+
+
+UNKNOWN = "Whether it was accepted is unknown, so it was not sent again."
 
 
 def endpoints(url):
@@ -78,10 +141,20 @@ class Relay:
         self.lock = threading.Lock()
         self.responses = {}
         self.watch = False
+        self.opened = threading.Event()
+        self.open_error = None
+        self.attempts = setting("MCP_SEND_ATTEMPTS", 5, 1)
+        self.retry_base_ms = setting("MCP_RETRY_BASE_MS", 500, 0)
+        self.retry_max_ms = setting("MCP_RETRY_MAX_MS", 10000, 0)
+        self.send_timeout_ms = setting("MCP_SEND_TIMEOUT_MS", 30000, 1)
+        self.open_timeout_ms = setting("MCP_OPEN_TIMEOUT_MS", 10000, 0)
+        self.sender = urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPSHandler(context=SSL_CTX))
 
     def _read_sse(self):
         req = urllib.request.Request(self.events, headers={"accept": "text/event-stream"})
         with urllib.request.urlopen(req, context=SSL_CTX) as resp:
+            self.opened.set()
             for raw in resp:
                 line = raw.decode("utf-8", "ignore").rstrip("\r\n")
                 if not line.startswith("data: "):
@@ -97,17 +170,98 @@ class Relay:
                     with self.lock:
                         self.responses[frame["id"]] = frame
 
+    def _receive(self):
+        try:
+            self._read_sse()
+        except urllib.error.HTTPError as err:
+            why = hint(err.code)
+            self.open_error = "the relay refused the event stream (HTTP %d)%s" % (err.code, ": " + why if why else "")
+        except (OSError, http.client.HTTPException) as err:
+            if self.opened.is_set():
+                sys.stderr.write("warning: the event stream broke (%s)\n" % err)
+            self.open_error = "could not open the event stream (%s)" % err
+        self.opened.set()
+
     def start(self):
-        threading.Thread(target=self._read_sse, daemon=True).start()
+        """Open the receive stream, and return only once it is open: a relay that
+        does not hold frames for a late subscriber would drop the reply."""
+        began = time.time()
+        threading.Thread(target=self._receive, daemon=True).start()
         time.sleep(1.0)  # let the subscription register (pings host: peer_joined)
+        if not self.opened.wait(max(0.0, self.open_timeout_ms / 1000.0 - (time.time() - began))):
+            sys.stderr.write("warning: the event stream has not opened after %d ms; sending anyway, "
+                             "but the reply may be missed.\n" % ((time.time() - began) * 1000))
+        elif self.open_error:
+            die(self.open_error + ". Nothing was sent.")
+
+    def _fail(self, frame, reason, attempts, outcome, message, status=None, detail=""):
+        """A frame that did not get through, said twice: on stderr for a person,
+        and on stdout as the JSON-RPC error of a request that has an id."""
+        frame = frame if isinstance(frame, dict) else {}
+        if frame.get("id") is not None and isinstance(frame.get("method"), str):
+            data = {"reason": reason, "method": frame["method"]}
+            if status is not None:
+                data["status"] = status
+            data.update(attempts=attempts, outcome=outcome)
+            print(json.dumps({"jsonrpc": "2.0", "id": frame["id"],
+                              "error": {"code": -32000, "message": message, "data": data}}, indent=2))
+            sys.stdout.flush()
+        die(message + (" (%s)" % detail if detail else ""))
 
     def post(self, frame):
+        """Send one frame, or report why not and exit. Returns once the relay has
+        accepted it, so the frames of one run always go out in order."""
         data = json.dumps(frame).encode("utf-8")
-        req = urllib.request.Request(
-            self.inbox, data=data, method="POST",
-            headers={"content-type": "application/json"},
-        )
-        urllib.request.urlopen(req, context=SSL_CTX).read()
+        method = str(frame.get("method") or "the frame") if isinstance(frame, dict) else "the frame"
+        attempt = 1
+        while True:
+            req = urllib.request.Request(
+                self.inbox, data=data, method="POST",
+                headers={"content-type": "application/json"},
+            )
+            body = b""
+            try:
+                self.sender.open(req, timeout=self.send_timeout_ms / 1000.0).close()
+                return
+            except urllib.error.HTTPError as err:
+                status, headers = err.code, err.headers
+                try:
+                    body = err.read(65536)
+                except (OSError, http.client.HTTPException):
+                    pass  # no whole body, so it cannot count as relay_busy
+                finally:
+                    err.close()
+            except (OSError, http.client.HTTPException) as err:
+                if is_timeout(err):
+                    self._fail(frame, "timeout", attempt, "unknown",
+                               "no answer to %s within %d ms. %s" % (method, self.send_timeout_ms, UNKNOWN))
+                self._fail(frame, "network", attempt, "unknown",
+                           "the connection failed while sending %s. %s" % (method, UNKNOWN),
+                           detail=str(getattr(err, "reason", None) or err))
+
+            if status != 503 or not is_busy(body):
+                if 400 <= status < 500 and status != 408:
+                    self._fail(frame, "rejected", attempt, "not_accepted",
+                               "the relay refused %s with HTTP %d. It was not accepted." % (method, status),
+                               status, hint(status))
+                self._fail(frame, "rejected", attempt, "unknown",
+                           "the relay answered %s with HTTP %d. %s" % (method, status, UNKNOWN), status)
+
+            detail = ""
+            if attempt < self.attempts:
+                asked = retry_after_ms(headers.get("retry-after"))
+                if asked <= self.retry_max_ms:
+                    backoff = min(self.retry_base_ms * 2 ** min(attempt - 1, 30), self.retry_max_ms)
+                    wait = max(backoff, asked)
+                    attempt += 1
+                    sys.stderr.write("note: the relay is busy; sending %s again in %d ms (attempt %d of %d).\n"
+                                     % (method, wait, attempt, self.attempts))
+                    time.sleep(wait / 1000.0)
+                    continue
+                detail = "it asked for a wait of %d ms, above MCP_RETRY_MAX_MS" % asked
+            self._fail(frame, "relay_busy", attempt, "not_accepted",
+                       "the relay is busy and did not accept %s (attempts: %d). It is safe to send it again."
+                       % (method, attempt), status, detail)
 
     def await_id(self, frame_id, timeout=15.0):
         end = time.time() + timeout

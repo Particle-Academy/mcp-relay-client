@@ -23,6 +23,15 @@
 // key") may be in it (?token=… / ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+//
+// Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
+// one answer that means it was not accepted. Any other failure is reported and
+// never resent, because a tool call must not run twice.
+//   MCP_SEND_ATTEMPTS=5        tries per frame, the first included
+//   MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
+//   MCP_RETRY_MAX_MS=10000     longest wait; a Retry-After above it ends the tries
+//   MCP_SEND_TIMEOUT_MS=30000  how long one POST may take
+//   MCP_OPEN_TIMEOUT_MS=10000  how long to wait for the receive stream to open
 
 // Skip TLS verification for self-signed certs (local dev) — must run before fetch.
 if (process.env.MCP_INSECURE) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
@@ -35,6 +44,38 @@ function die(msg: string): never {
   process.stderr.write("error: " + msg + "\n");
   process.exit(1);
 }
+
+function setting(name: string, fallback: number, smallest: number): number {
+  const raw = process.env[name] || String(fallback);
+  if (!/^[0-9]{1,9}$/.test(raw) || Number(raw) < smallest) {
+    die(`${name} must be a whole number from ${smallest} to 999999999, not '${raw}'`);
+  }
+  return Number(raw);
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** The wait a Retry-After header asks for, in ms; 0 when there is none we can read. */
+function retryAfterMs(value: string | null): number {
+  const v = (value ?? "").trim();
+  if (/^[0-9]+$/.test(v)) return Number(v) * 1000;
+  const at = v.endsWith("GMT") ? Date.parse(v) : NaN;
+  return Number.isNaN(at) ? 0 : Math.max(0, at - Date.now());
+}
+
+function hint(status: number): string {
+  if (status === 401 || status === 403) return "the relay rejected the token; the session link may have expired";
+  if (status === 404) return "no such session; check the session id in the link";
+  return "";
+}
+
+/** fetch() reports most failures as a bare "fetch failed", with the reason in `cause`. */
+function reasonOf(e: unknown): string {
+  const cause = (e as { cause?: { code?: string; message?: string } })?.cause;
+  return cause?.code || cause?.message || (e instanceof Error ? e.message : String(e));
+}
+
+const UNKNOWN = "Whether it was accepted is unknown, so it was not sent again.";
 
 function endpoints(rawUrl: string): { session: string; inbox: string; events: string; poll: string } {
   const u = new URL(rawUrl);
@@ -87,14 +128,31 @@ async function main(): Promise<void> {
 
   const { inbox, events } = endpoints(url);
 
+  const limits = {
+    attempts: setting("MCP_SEND_ATTEMPTS", 5, 1),
+    retryBaseMs: setting("MCP_RETRY_BASE_MS", 500, 0),
+    retryMaxMs: setting("MCP_RETRY_MAX_MS", 10000, 0),
+    sendTimeoutMs: setting("MCP_SEND_TIMEOUT_MS", 30000, 1),
+    openTimeoutMs: setting("MCP_OPEN_TIMEOUT_MS", 10000, 0),
+  };
+
+  // A reply can arrive before anyone waits for it, so keep the ones nobody has claimed.
   const pending = new Map<number | string, (f: Frame) => void>();
+  const arrived = new Map<number | string, Frame>();
+  let opened: () => void = () => {};
+  const open = new Promise<"open">((resolve) => (opened = () => resolve("open")));
   const watching = cmd === "watch";
 
   // Background SSE reader.
   const ac = new AbortController();
   const readSSE = async (): Promise<void> => {
     const res = await fetch(events, { signal: ac.signal, headers: { accept: "text/event-stream" } });
-    if (!res.body) die("no SSE stream");
+    if (!res.ok) {
+      const why = hint(res.status);
+      throw new Error(`the relay refused the event stream (HTTP ${res.status})${why ? `: ${why}` : ""}`);
+    }
+    if (!res.body) throw new Error("the relay sent no event stream");
+    opened();
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -116,8 +174,10 @@ async function main(): Promise<void> {
         }
         if (watching) {
           console.log(JSON.stringify(frame));
-        } else if (frame.id != null && pending.has(frame.id)) {
-          pending.get(frame.id)!(frame);
+        } else if (frame.id != null) {
+          const waiter = pending.get(frame.id);
+          if (waiter) waiter(frame);
+          else arrived.set(frame.id, frame);
           pending.delete(frame.id);
         }
       }
@@ -130,18 +190,102 @@ async function main(): Promise<void> {
     return;
   }
 
-  readSSE().catch(() => {});
-  const post = (frame: Frame) =>
-    fetch(inbox, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(frame) });
+  let isOpen = false;
+  void open.then(() => (isOpen = true));
+  const broken = readSSE().then(
+    () => new Promise<never>(() => {}),
+    (e: unknown) => {
+      if (isOpen) process.stderr.write(`warning: the event stream broke (${reasonOf(e)})\n`);
+      return e;
+    },
+  );
+
+  // A frame that did not get through, said twice: on stderr for a person, and on
+  // stdout as the JSON-RPC error of a request that has an id.
+  const fail = async (
+    frame: Frame,
+    data: { reason: string; status?: number; attempts: number; outcome: "unknown" | "not_accepted" },
+    message: string,
+    detail = "",
+  ): Promise<never> => {
+    if (frame.id != null && typeof frame.method === "string") {
+      const { reason, ...rest } = data;
+      const error = { code: -32000, message, data: { reason, method: frame.method, ...rest } };
+      const text = JSON.stringify({ jsonrpc: "2.0", id: frame.id, error }, null, 2) + "\n";
+      await new Promise<void>((done) => process.stdout.write(text, () => done()));
+    }
+    die(message + (detail ? ` (${detail})` : ""));
+  };
+
+  // Send one frame, or report why not and exit. Resolves once the relay has
+  // accepted it, so the frames of one run always go out in order.
+  const post = async (frame: Frame): Promise<void> => {
+    const method = frame.method || "the frame";
+    for (let attempt = 1; ; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(inbox, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(frame),
+          redirect: "manual", // following one would send the frame a second time
+          signal: AbortSignal.timeout(limits.sendTimeoutMs),
+        });
+      } catch (e) {
+        if ((e as Error)?.name === "TimeoutError") {
+          return fail(frame, { reason: "timeout", attempts: attempt, outcome: "unknown" }, `no answer to ${method} within ${limits.sendTimeoutMs} ms. ${UNKNOWN}`);
+        }
+        return fail(frame, { reason: "network", attempts: attempt, outcome: "unknown" }, `the connection failed while sending ${method}. ${UNKNOWN}`, reasonOf(e));
+      }
+      if (res.ok) {
+        void res.body?.cancel().catch(() => {});
+        return;
+      }
+
+      const { status } = res;
+      // A body that is cut off or is not JSON cannot count as relay_busy.
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      if (status !== 503 || body?.error !== "relay_busy") {
+        if (status >= 400 && status < 500 && status !== 408) {
+          return fail(frame, { reason: "rejected", status, attempts: attempt, outcome: "not_accepted" }, `the relay refused ${method} with HTTP ${status}. It was not accepted.`, hint(status));
+        }
+        return fail(frame, { reason: "rejected", status, attempts: attempt, outcome: "unknown" }, `the relay answered ${method} with HTTP ${status}. ${UNKNOWN}`);
+      }
+
+      let detail = "";
+      if (attempt < limits.attempts) {
+        const asked = retryAfterMs(res.headers.get("retry-after"));
+        if (asked <= limits.retryMaxMs) {
+          const wait = Math.max(asked, Math.min(limits.retryBaseMs * 2 ** (attempt - 1), limits.retryMaxMs));
+          process.stderr.write(`note: the relay is busy; sending ${method} again in ${wait} ms (attempt ${attempt + 1} of ${limits.attempts}).\n`);
+          await sleep(wait);
+          continue;
+        }
+        detail = `it asked for a wait of ${asked} ms, above MCP_RETRY_MAX_MS`;
+      }
+      return fail(frame, { reason: "relay_busy", status, attempts: attempt, outcome: "not_accepted" }, `the relay is busy and did not accept ${method} (attempts: ${attempt}). It is safe to send it again.`, detail);
+    }
+  };
   const awaitId = (id: number | string, timeout = 15000): Promise<Frame | null> =>
     new Promise((resolve) => {
+      const early = arrived.get(id);
+      if (early) return resolve(early);
       pending.set(id, resolve);
       setTimeout(() => {
         if (pending.delete(id)) resolve(null);
       }, timeout);
     });
 
-  await new Promise((r) => setTimeout(r, 1000)); // let SSE subscribe (pings host)
+  // Send nothing until the receive stream is open: a relay that does not hold
+  // frames for a late subscriber would drop the reply.
+  const began = Date.now();
+  await sleep(1000); // let the subscription register (pings host: peer_joined)
+  const state = await Promise.race([open, broken, sleep(Math.max(0, limits.openTimeoutMs - 1000)).then(() => "late")]);
+  if (state === "late") {
+    process.stderr.write(`warning: the event stream has not opened after ${Date.now() - began} ms; sending anyway, but the reply may be missed.\n`);
+  } else if (state !== "open") {
+    die(`${reasonOf(state)}. Nothing was sent.`);
+  }
   await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "connect.ts", version: "1" } } });
   if ((await awaitId(1)) === null) die("no response — is the session live and the host connected?");
   await post({ jsonrpc: "2.0", method: "notifications/initialized" });

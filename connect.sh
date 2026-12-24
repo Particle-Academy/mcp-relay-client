@@ -21,12 +21,22 @@
 #   https://host/agent-relay/ABC?token=XYZ
 #   https://host/agent-relay/ABC/inbox?token=XYZ
 #
-# Env: MCP_TOKEN (token), MCP_RELAY_PATH (relay mount, default agent-relay).
+# Env: MCP_TOKEN (token), MCP_RELAY_PATH (relay mount, default agent-relay),
+# MCP_INSECURE (skip TLS), MCP_WAIT_TICKS (reply wait, x 0.2s, default 75).
+#
+# Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
+# one answer that means it was not accepted. Any other failure is reported and
+# never resent, because a tool call must not run twice.
+#   MCP_SEND_ATTEMPTS=5      tries per frame, the first included
+#   MCP_RETRY_BASE_MS=500    first wait, doubling; a longer Retry-After wins
+#   MCP_RETRY_MAX_MS=10000   longest wait; a Retry-After above it ends the tries
+#   MCP_SEND_TIMEOUT_MS=30000  how long one POST may take
+#   MCP_OPEN_TIMEOUT_MS=10000  how long to wait for the receive stream to open
 set -euo pipefail
 
 URL="${1:-}"; CMD="${2:-}"
 [ -z "$URL" ] || [ -z "$CMD" ] && {
-  grep '^#' "$0" | sed 's/^# \{0,1\}//' | sed -n '3,28p'; exit 2;
+  sed -n '3,${/^#/!q;s/^# \{0,1\}//;p;}' "$0"; exit 2;
 }
 shift 2
 
@@ -75,30 +85,160 @@ pretty() { # pretty-print JSON from stdin, falling back to raw
   else cat; fi
 }
 
-# MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
-CURL_OPTS=(); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
+setting() { # $1=env var $2=default $3=smallest allowed
+  local v="${!1:-$2}"
+  if [[ "$v" =~ ^[0-9]{1,9}$ ]] && [ "$((10#$v))" -ge "$3" ]; then echo "$((10#$v))"; return 0; fi
+  echo "error: $1 must be a whole number from $3 to 999999999, not '$v'" >&2
+  return 1
+}
+SEND_ATTEMPTS=$(setting MCP_SEND_ATTEMPTS 5 1) || exit 2
+RETRY_BASE_MS=$(setting MCP_RETRY_BASE_MS 500 0) || exit 2
+RETRY_MAX_MS=$(setting MCP_RETRY_MAX_MS 10000 0) || exit 2
+SEND_TIMEOUT_MS=$(setting MCP_SEND_TIMEOUT_MS 30000 1) || exit 2
+OPEN_TIMEOUT_MS=$(setting MCP_OPEN_TIMEOUT_MS 10000 0) || exit 2
 
-SSE_FILE=$(mktemp)
+seconds() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; } # from ms
+
+# MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
+# The rest overrides a ~/.curlrc: curl must never resend a frame on its own.
+CURL_OPTS=(-sS --retry 0 --no-location); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
+
+WORK=$(mktemp -d)
+SSE_FILE="$WORK/events"
 # `${SSE_PID:-}` because an early exit (a usage error, a bad URL) fires this trap
 # before the stream is started, and under `set -u` a bare $SSE_PID turns a clean
 # "usage:" message into an unbound-variable error on the way out.
-cleanup() { [ -n "${SSE_PID:-}" ] && kill "$SSE_PID" 2>/dev/null; rm -f "${SSE_FILE:-}"; return 0; }
+cleanup() { [ -n "${SSE_PID:-}" ] && kill "$SSE_PID" 2>/dev/null; [ -n "${WORK:-}" ] && rm -rf "$WORK"; return 0; }
 trap cleanup EXIT
-curl "${CURL_OPTS[@]}" -sN "$EVENTS" > "$SSE_FILE" 2>/dev/null & SSE_PID=$!
+# -i puts the response headers in the file too, which is how wait_open knows the
+# relay has answered before the first event arrives.
+curl "${CURL_OPTS[@]}" --suppress-connect-headers -iN "$EVENTS" > "$SSE_FILE" 2>"$WORK/events.err" & SSE_PID=$!
+
+hint() { # $1=HTTP status — what it usually means
+  case "$1" in
+    401|403) echo "the relay rejected the token; the session link may have expired" ;;
+    404) echo "no such session; check the session id in the link" ;;
+  esac
+}
+
+# Send nothing until the receive stream is open: a relay that does not hold
+# frames for a late subscriber would drop the reply.
+wait_open() {
+  local waited=1000 status why
+  sleep 1 # let the subscription register (also pings the host: peer_joined)
+  until grep -aqE '^HTTP/[0-9.]+ 2' "$SSE_FILE"; do
+    status=$(sed -nE 's#^HTTP/[0-9.]+ ([345][0-9][0-9]).*#\1#p' "$SSE_FILE" | tail -1)
+    if [ -n "$status" ]; then
+      why=$(hint "$status")
+      echo "error: the relay refused the event stream (HTTP $status)${why:+: $why}. Nothing was sent." >&2
+      return 1
+    fi
+    if ! kill -0 "$SSE_PID" 2>/dev/null; then
+      echo "error: could not open the event stream ($(head -1 "$WORK/events.err")). Nothing was sent." >&2
+      return 1
+    fi
+    if [ "$waited" -ge "$OPEN_TIMEOUT_MS" ]; then
+      echo "warning: the event stream has not opened after $waited ms; sending anyway, but the reply may be missed." >&2
+      return 0
+    fi
+    sleep 0.2; waited=$((waited + 200))
+  done
+}
+
+# The wait the last answer asked for, in ms; 0 when it gave none we can read.
+retry_after_ms() {
+  local v at
+  v=$(tr -d '\r' < "$WORK/head" | sed -nE 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' | tail -1)
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    [ "${#v}" -le 9 ] || v=999999999
+    echo "$((10#$v * 1000))"
+  elif [[ "$v" == *GMT ]]; then
+    at=$(date -u -d "$v" +%s 2>/dev/null || date -j -u -f '%a, %d %b %Y %H:%M:%S GMT' "$v" +%s 2>/dev/null || echo 0)
+    at=$(((at - $(date +%s)) * 1000))
+    [ "$at" -gt 0 ] && echo "$at" || echo 0
+  else
+    echo 0
+  fi
+}
+
+is_busy() { # is the last answer's body {"error":"relay_busy"}?
+  case "$(tr -d '[:space:]' < "$WORK/body")" in
+    '{"error":"relay_busy"}'|'{"error":"relay_busy",'*'}') return 0 ;;
+  esac
+  return 1
+}
+
+# A frame that did not get through, said twice: on stderr for a person, and on
+# stdout as the JSON-RPC error of a request that has an id.
+fail() { # $1=reason $2=HTTP status $3=attempts $4=outcome $5=method $6=id $7=message $8=detail
+  echo "error: $7${8:+ ($8)}" >&2
+  if [ -n "$6" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s","data":{"reason":"%s","method":"%s",%s"attempts":%s,"outcome":"%s"}}}\n' \
+      "$6" "$7" "$1" "$5" "${2:+\"status\":$2,}" "$3" "$4" | pretty
+  fi
+  return 1
+}
 
 # The relay accepts a POST and answers on the SSE stream, so a 2xx here means
-# "queued", NOT "handled". A 4xx (bad token, dead session) used to be discarded
-# into /dev/null and surfaced later as an unexplained timeout.
-post() {
-  local code
-  code=$(curl "${CURL_OPTS[@]}" -s -o /dev/null -w '%{http_code}' \
-    -X POST "$INBOX" -H 'content-type: application/json' -d "$1")
-  case "$code" in
-    2*) return 0 ;;
-    401|403) echo "error: relay rejected the token (HTTP $code) — the session link may have expired." >&2; return 1 ;;
-    404) echo "error: no such session (HTTP 404) — check the session id in the link." >&2; return 1 ;;
-    *)   echo "error: relay refused the frame (HTTP $code)." >&2; return 1 ;;
-  esac
+# "queued", NOT "handled".
+post() { # $1=frame $2=its id as JSON, empty for a notification
+  local frame="$1" id="${2:-}" method="the frame" attempt=1 rc code wait asked i detail=""
+  local unknown="Whether it was accepted is unknown, so it was not sent again."
+  [[ "$frame" =~ \"method\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_./$-]+)\" ]] && method="${BASH_REMATCH[1]}"
+  while :; do
+    : > "$WORK/head"; : > "$WORK/body"; rc=0
+    code=$(curl "${CURL_OPTS[@]}" --max-time "$(seconds "$SEND_TIMEOUT_MS")" \
+      -D "$WORK/head" -o "$WORK/body" -w '%{http_code}' \
+      -X POST "$INBOX" -H 'content-type: application/json' -d "$frame" 2>"$WORK/err") || rc=$?
+    case "$code" in
+      2*) return 0 ;;
+      [345]*) ;;
+      *)
+        if [ "$rc" -eq 28 ]; then
+          fail timeout "" "$attempt" unknown "$method" "$id" "no answer to $method within $SEND_TIMEOUT_MS ms. $unknown"
+        else
+          fail network "" "$attempt" unknown "$method" "$id" "the connection failed while sending $method. $unknown" "$(head -1 "$WORK/err")"
+        fi
+        return 1 ;;
+    esac
+    if [ "$code" != 503 ] || ! is_busy; then
+      case "$code" in
+        408) ;;
+        4*) fail rejected "$code" "$attempt" not_accepted "$method" "$id" "the relay refused $method with HTTP $code. It was not accepted." "$(hint "$code")"; return 1 ;;
+      esac
+      fail rejected "$code" "$attempt" unknown "$method" "$id" "the relay answered $method with HTTP $code. $unknown"
+      return 1
+    fi
+
+    if [ "$attempt" -lt "$SEND_ATTEMPTS" ]; then
+      asked=$(retry_after_ms)
+      if [ "$asked" -le "$RETRY_MAX_MS" ]; then
+        wait=$RETRY_BASE_MS
+        for ((i = 1; i < attempt && wait < RETRY_MAX_MS; i++)); do wait=$((wait * 2)); done
+        [ "$wait" -le "$RETRY_MAX_MS" ] || wait=$RETRY_MAX_MS
+        [ "$wait" -ge "$asked" ] || wait=$asked
+        echo "note: the relay is busy; sending $method again in $wait ms (attempt $((attempt + 1)) of $SEND_ATTEMPTS)." >&2
+        sleep "$(seconds "$wait")"
+        attempt=$((attempt + 1))
+        continue
+      fi
+      detail="it asked for a wait of $asked ms, above MCP_RETRY_MAX_MS"
+    fi
+    fail relay_busy "$code" "$attempt" not_accepted "$method" "$id" \
+      "the relay is busy and did not accept $method (attempts: $attempt). It is safe to send it again." "$detail"
+    return 1
+  done
+}
+
+# The id of a raw request, as JSON (5 or "abc"); nothing for a notification.
+frame_id() {
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -c 'if type == "object" and (.method | type) == "string" and .id != null then .id else empty end' 2>/dev/null || true
+  elif command -v node >/dev/null 2>&1; then
+    printf '%s' "$1" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const f=JSON.parse(s);if(typeof f.method==="string"&&f.id!=null)console.log(JSON.stringify(f.id))}catch{}})'
+  else
+    printf '%s' "$1" | sed -nE 's/.*"id":([0-9]+).*/\1/p' | head -1
+  fi
 }
 
 # WAIT_TICKS x 0.2s. Overridable: some tools (a big page_describe, a slow nav)
@@ -106,9 +246,10 @@ post() {
 WAIT_TICKS="${MCP_WAIT_TICKS:-75}"
 
 await() { # $1=id ; echo the matching frame's JSON (data: stripped), or fail LOUDLY
-  local id="$1" i=0 line
+  local id="$1" i=0 line pattern
+  pattern=$(printf '%s' "$id" | sed 's/[][\.*^$]/\\&/g')
   while [ "$i" -lt "$WAIT_TICKS" ]; do
-    line=$(grep -a "\"id\":$id[,}]" "$SSE_FILE" 2>/dev/null | head -1 || true)
+    line=$(grep -a "\"id\":$pattern[,}]" "$SSE_FILE" 2>/dev/null | head -1 || true)
     [ -n "$line" ] && { printf '%s\n' "${line#data: }"; return 0; }
     sleep 0.2; i=$((i+1))
   done
@@ -165,10 +306,10 @@ if [ "$CMD" = "call" ]; then
   fi
 fi
 
-sleep 1  # let the SSE subscription register (also pings the host: peer_joined)
-post '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"connect.sh","version":"1"}}}'
+wait_open || exit 1
+post '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"connect.sh","version":"1"}}}' 1 || exit 1
 await 1 >/dev/null || { echo "error: no response — is the session live and the host connected?" >&2; exit 1; }
-post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+post '{"jsonrpc":"2.0","method":"notifications/initialized"}' || exit 1
 
 # `await N | pretty` is WRONG and was the reason every failure was silent: in a
 # pipeline the exit status is `pretty`'s, so an await that returned 1 printed
@@ -181,7 +322,7 @@ emit() { # $1=id — await it, print it, or exit non-zero having explained why
 
 case "$CMD" in
   tools)
-    post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' || exit 1
+    post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' 2 || exit 1
     emit 2 ;;
   call)
     # NAME/CALL_ARGS were validated above, before any network call.
@@ -189,13 +330,13 @@ case "$CMD" in
     # `}`, so the trailing brace is appended literally and every call WITH
     # arguments posted `"arguments":{}}}}`, invalid JSON the host silently
     # dropped. CALL_ARGS is built with a plain test instead.
-    post "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$CALL_ARGS}}" || exit 1
+    post "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$CALL_ARGS}}" 3 || exit 1
     emit 3 ;;
   send)
     FRAME="${1:-}"
     [ -z "$FRAME" ] && { echo "usage: connect.sh <url> send '<jsonrpc-frame>'" >&2; exit 2; }
-    post "$FRAME" || exit 1
-    ID=$(printf '%s' "$FRAME" | sed -nE 's/.*"id":([0-9]+).*/\1/p' | head -1)
+    ID=$(frame_id "$FRAME")
+    post "$FRAME" "$ID" || exit 1
     [ -n "$ID" ] && { emit "$ID"; } || { sleep 1; echo "(sent; no id to await)"; } ;;
   *)
     echo "unknown command: $CMD (use tools|call|send|watch)" >&2; exit 2 ;;

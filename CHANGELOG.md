@@ -12,6 +12,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`connect.sh`, `.py`, `.ts` and `.go` resend a frame the relay was too busy to
+  take.** After HTTP 503 `{"error":"relay_busy"}` they wait (`Retry-After`, or a
+  doubling delay) and try again, up to 5 times, keeping the order. Settings:
+  `MCP_SEND_ATTEMPTS`, `MCP_RETRY_BASE_MS`, `MCP_RETRY_MAX_MS`,
+  `MCP_SEND_TIMEOUT_MS`, `MCP_OPEN_TIMEOUT_MS`. To get this, download the file
+  again. The npx CLI is unchanged.
+
+### Changed
+
+- **The same four clients report every other failed send, and never resend it.**
+  They exit 1 with the reason on stderr and, for a request with an id, a JSON-RPC
+  error (code `-32000`) on stdout whose `data.outcome` is `unknown` or
+  `not_accepted`. If a script reads their stdout, check for `error`. A POST with
+  no answer now ends after 30 seconds instead of waiting for ever.
+- **They wait for the receive stream to open before sending** (up to 10 seconds)
+  instead of a fixed second, and stop with the reason if the relay refuses it.
+
+### Fixed
+
+- `connect.ts` and `connect.go` followed a redirect of the POST, which sent the
+  frame again. No client follows one now.
+- `connect.ts` ignored the HTTP status of a send, and lost a reply that arrived
+  before it started waiting. `connect.go` ignored the status too.
+- `connect.go` printed the relay URL, token included, when a connection failed.
+- `connect.sh send` handles string ids, and no longer mistakes an `id` inside
+  `params` for the request's own.
+
 ### Security
 
 - Patch the Vite development dependency tree for GHSA-p4f5-76q4-ffq7; dev-server only; the published package is unchanged.
