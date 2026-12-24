@@ -12,31 +12,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+The `connect.*` files are downloads, not part of the npm package: to get these
+changes there, download the file again.
+
 ### Added
 
-- **`connect.sh`, `.py`, `.ts` and `.go` resend a frame the relay was too busy to
-  take.** After HTTP 503 `{"error":"relay_busy"}` they wait (`Retry-After`, or a
-  doubling delay) and try again, up to 5 times, keeping the order. Settings:
-  `MCP_SEND_ATTEMPTS`, `MCP_RETRY_BASE_MS`, `MCP_RETRY_MAX_MS`,
-  `MCP_SEND_TIMEOUT_MS`, `MCP_OPEN_TIMEOUT_MS`. To get this, download the file
-  again. The npx CLI is unchanged.
+- **All five clients resend a frame the relay was too busy to take.** After HTTP
+  503 `{"error":"relay_busy"}` they wait (`Retry-After`, or a doubling delay) and
+  try again, up to 5 times, keeping the order. Settings: `MCP_SEND_ATTEMPTS`,
+  `MCP_RETRY_BASE_MS`, `MCP_RETRY_MAX_MS`, `MCP_SEND_TIMEOUT_MS`,
+  `MCP_OPEN_TIMEOUT_MS`; the npx CLI also takes them as flags. Consumers do
+  nothing.
+- **`MCP_SEND_QUEUE` / `--send-queue`** (1000): how many frames the stdio bridge
+  holds behind the one being sent. A request beyond it is refused with an error.
 
 ### Changed
 
-- **The same four clients report every other failed send, and never resend it.**
-  They exit 1 with the reason on stderr and, for a request with an id, a JSON-RPC
+- **BREAKING: every other failed send is reported, and never resent.** A command
+  exits 1 with the reason on stderr and, for a request with an id, a JSON-RPC
   error (code `-32000`) on stdout whose `data.outcome` is `unknown` or
-  `not_accepted`. If a script reads their stdout, check for `error`. A POST with
-  no answer now ends after 30 seconds instead of waiting for ever.
-- **They wait for the receive stream to open before sending** (up to 10 seconds)
-  instead of a fixed second, and stop with the reason if the relay refuses it.
+  `not_accepted`. If a script reads that stdout, check for `error`; otherwise do
+  nothing. A POST with no answer now ends after 30 seconds.
+- **The stdio bridge answers a request that did not get through** with that same
+  error, so the MCP client no longer waits for a reply that cannot come. A failed
+  notification is reported on stderr only. Consumers do nothing.
+- **The stdio bridge sends one frame at a time, in the order it read them.** When
+  stdin closes it finishes sending what it has read, then exits.
+- **The receive leg opens before anything is sent.** The `connect.*` files wait
+  up to 10 seconds for it instead of a fixed second, and stop with the reason if
+  the relay refuses it.
 
 ### Fixed
 
-- `connect.ts` and `connect.go` followed a redirect of the POST, which sent the
-  frame again. No client follows one now.
-- `connect.ts` ignored the HTTP status of a send, and lost a reply that arrived
-  before it started waiting. `connect.go` ignored the status too.
+- The npx CLI, `connect.ts` and `connect.go` followed a redirect of the POST,
+  which sent the frame again. No client follows one now.
+- The npx CLI, `connect.ts` and `connect.go` ignored the HTTP status of a send.
+- The stdio bridge writes only JSON-RPC to stdout: a relay frame that is not is
+  dropped with a note on stderr, without losing the frames next to it.
+- `connect.ts` lost a reply that arrived before it started waiting.
 - `connect.go` printed the relay URL, token included, when a connection failed.
 - `connect.sh send` handles string ids, and no longer mistakes an `id` inside
   `params` for the request's own.

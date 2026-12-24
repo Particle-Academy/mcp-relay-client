@@ -112,27 +112,28 @@ bash connect.sh "$URL" call whiteboard_add_sticky '{"x":300,"y":200,"text":"hell
 | `MCP_RELAY_PATH` | `--relay <path>` | `agent-relay` | Relay mount path (apps that mount it elsewhere; `whiteboard-share` is a back-compat alias). |
 | `MCP_INSECURE` | `--insecure` | unset | Skip TLS verification (self-signed certs / local dev only). |
 
-The single-file clients (`connect.sh`, `.py`, `.ts`, `.go`) also read these. All
-are whole numbers. The npx CLI does not use them yet.
+Limits, all whole numbers. The single-file clients read the variables; the npx
+CLI takes the flags too.
 
-| Var | Default | Meaning |
-|---|---|---|
-| `MCP_SEND_ATTEMPTS` | `5` | Tries per frame when the relay is busy, the first included. |
-| `MCP_RETRY_BASE_MS` | `500` | First wait between tries; it doubles each time. A longer `Retry-After` wins. |
-| `MCP_RETRY_MAX_MS` | `10000` | Longest wait. A `Retry-After` above it ends the tries. |
-| `MCP_SEND_TIMEOUT_MS` | `30000` | How long one POST may go unanswered. |
-| `MCP_OPEN_TIMEOUT_MS` | `10000` | How long to wait for the receive stream to open before sending anyway. |
+| Var | Flag (npx CLI) | Default | Meaning |
+|---|---|---|---|
+| `MCP_SEND_ATTEMPTS` | `--send-attempts <n>` | `5` | Tries per frame when the relay is busy, the first included. |
+| `MCP_RETRY_BASE_MS` | `--retry-base-ms <n>` | `500` | First wait between tries; it doubles each time. A longer `Retry-After` wins. |
+| `MCP_RETRY_MAX_MS` | `--retry-max-ms <n>` | `10000` | Longest wait. A `Retry-After` above it ends the tries. |
+| `MCP_SEND_TIMEOUT_MS` | `--send-timeout-ms <n>` | `30000` | How long one POST may go unanswered. |
+| `MCP_OPEN_TIMEOUT_MS` | `--open-timeout-ms <n>` | `10000` | How long to wait for the receive leg to open. After that the single-file clients warn and send anyway; the npx CLI sends nothing and reports it. |
+| `MCP_SEND_QUEUE` | `--send-queue <n>` | `1000` | Stdio bridge only: frames that may wait behind the one being sent. |
 
 ## When a frame is not accepted
 
-The single-file clients send a frame again after exactly one answer: HTTP 503
+Every client sends a frame again after exactly one answer: HTTP 503
 with the body `{"error":"relay_busy"}`, which means the relay did not take it.
 Frames go out one at a time, so a later frame never overtakes a busy one.
 
 Every other failure is reported and **never resent**, because the frame may have
-been delivered and a tool call must not run twice. The client prints the reason
-on stderr, exits 1, and for a request with an id prints a JSON-RPC error on
-stdout:
+been delivered and a tool call must not run twice. The reason goes to stderr, and
+a request with an id gets a JSON-RPC error on stdout. A command then exits 1; the
+stdio bridge carries on with the next frame.
 
 ```json
 {
@@ -153,6 +154,8 @@ stdout:
 | `rejected` | `unknown` | A redirect, 408 or 5xx. |
 | `network` | `unknown` | The connection failed. |
 | `timeout` | `unknown` | No answer within `MCP_SEND_TIMEOUT_MS`. |
+| `queue_full` | `not_accepted` | Stdio bridge: never sent, `MCP_SEND_QUEUE` frames were already waiting. |
+| `not_connected` | `not_accepted` | Stdio bridge: never sent, the receive leg could not be opened. |
 
 When the outcome is `unknown`, look at the page's state before calling again.
 

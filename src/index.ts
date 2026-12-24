@@ -1,7 +1,7 @@
 // mcp-relay-client — zero-install MCP client + stdio bridge for an
 // agent-integrations relay session (the protocol shipped by
 // @particle-academy/agent-integrations: POST JSON-RPC to /inbox, read the
-// host's frames from an SSE /events stream). Drives any app that mounts the
+// host's frames from the long-poll /poll leg). Drives any app that mounts the
 // relay + a MicroMcpServer — e.g. the Fancy UI Agent Playground or a site-wide
 // co-browse session.
 //
@@ -13,6 +13,20 @@
 import process from "node:process";
 import { createInterface } from "node:readline";
 import { endpoints, type Endpoints } from "./endpoints.js";
+import {
+  errorFor,
+  hint,
+  LIMIT_FLAGS,
+  methodOf,
+  readLimits,
+  reasonOf,
+  requestsOf,
+  sendFrame,
+  sleep,
+  type Failure,
+  type Frame,
+  type Limits,
+} from "./relay-sender.js";
 import { readFileSync } from "node:fs";
 
 /**
@@ -34,15 +48,6 @@ const VERSION: string = (
   ) as { version: string }
 ).version;
 
-type Frame = {
-  jsonrpc: string;
-  id?: number | string;
-  method?: string;
-  result?: unknown;
-  error?: unknown;
-  params?: unknown;
-};
-
 const HELP = `mcp-relay-client v${VERSION} — connect to an agent-integrations relay MCP session.
 
 Usage
@@ -62,54 +67,59 @@ Options / env
   --token <tok>     MCP_TOKEN      session token (if not in the URL)
   --relay <path>    MCP_RELAY_PATH relay mount path (default agent-relay)
   --insecure        MCP_INSECURE   skip TLS verification (self-signed, local dev)
-  --help -h         --version -v`;
+  --help -h         --version -v
+
+Sending: a frame is sent again only after HTTP 503 {"error":"relay_busy"}, the one
+answer that means it was not accepted. Any other failure is reported, never resent.
+  --send-attempts <n>    MCP_SEND_ATTEMPTS    tries per frame (default 5)
+  --retry-base-ms <n>    MCP_RETRY_BASE_MS    first wait, doubling (500)
+  --retry-max-ms <n>     MCP_RETRY_MAX_MS     longest wait (10000)
+  --send-timeout-ms <n>  MCP_SEND_TIMEOUT_MS  how long one POST may take (30000)
+  --open-timeout-ms <n>  MCP_OPEN_TIMEOUT_MS  wait for the receive leg (10000)
+  --send-queue <n>       MCP_SEND_QUEUE       bridge: frames that may wait (1000)`;
+
+const log = (msg: string): boolean => process.stderr.write(`mcp-relay-client: ${msg}\n`);
 
 function die(msg: string): never {
-  process.stderr.write(`mcp-relay-client: ${msg}\n`);
+  log(msg);
   process.exit(1);
 }
 
-/** Read the SSE /events stream, invoking `onFrame` for each JSON-RPC frame. */
-async function readSSE(
-  url: string,
-  onFrame: (f: Frame) => void,
-  signal: AbortSignal,
-): Promise<void> {
-  const res = await fetch(url, { signal, headers: { accept: "text/event-stream" } });
-  if (!res.ok || !res.body) throw new Error(`SSE connect failed (${res.status})`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return;
-    buf += decoder.decode(value, { stream: true });
-    let i: number;
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-      const block = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      const line = block.split("\n").find((l) => l.startsWith("data: "));
-      if (!line) continue;
-      const data = line.slice(6);
-      if (data === "invalid_token") throw new Error("relay rejected the token");
-      let frame: Frame;
-      try {
-        frame = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      onFrame(frame);
-    }
-  }
-}
+const describe = (failure: Failure): string => failure.message + (failure.detail ? ` (${failure.detail})` : "");
+
+/** Write to stdout, and resolve once it is out: process.exit() can cut a pipe short. */
+const print = (text: string): Promise<void> => new Promise((done) => process.stdout.write(text, () => done()));
 
 type PollPayload = { subscriber?: string; frames?: Array<Frame | string> };
 
 async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal): Promise<PollPayload> {
   const suffix = `${url}&wait=${wait}${subscriber ? `&subscriber=${encodeURIComponent(subscriber)}` : ""}`;
   const res = await fetch(suffix, { signal, headers: { accept: "application/json", "cache-control": "no-cache" } });
-  if (!res.ok) throw new Error(`long-poll failed (${res.status})`);
+  if (!res.ok) {
+    const why = hint(res.status);
+    throw new Error(`refused the receive leg (HTTP ${res.status})${why ? `: ${why}` : ""}`);
+  }
   return (await res.json()) as PollPayload;
+}
+
+/** The receive leg is open once the relay has given us a subscriber. */
+function openPoll(url: string, limits: Limits, signal: AbortSignal): Promise<PollPayload> {
+  return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]));
+}
+
+/** The JSON-RPC frames of a poll. Anything else is dropped: stdout carries JSON-RPC only. */
+function framesOf(payload: PollPayload): Frame[] {
+  const frames: Frame[] = [];
+  for (const raw of payload.frames ?? []) {
+    try {
+      const frame = (typeof raw === "string" ? JSON.parse(raw) : raw) as Frame;
+      if (Array.isArray(frame) || frame?.jsonrpc === "2.0") frames.push(frame);
+      else log("skipping a relay frame that is not JSON-RPC");
+    } catch {
+      log("skipping a relay frame that is not JSON");
+    }
+  }
+  return frames;
 }
 
 async function readPoll(
@@ -122,103 +132,156 @@ async function readPoll(
   while (!signal.aborted) {
     const payload = await pollOnce(url, current, 20_000, signal);
     current = payload.subscriber ?? current;
-    for (const raw of payload.frames ?? []) {
-      const frame = typeof raw === "string" ? JSON.parse(raw) as Frame : raw;
-      onFrame(frame);
-    }
+    framesOf(payload).forEach(onFrame);
   }
-}
-
-function post(inbox: string, frame: Frame): Promise<unknown> {
-  return fetch(inbox, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(frame),
-  });
 }
 
 /**
  * STDIO MCP bridge: newline-delimited JSON-RPC on stdin → relay inbox; relay
- * SSE frames → stdout (one JSON per line). Transparent — the initialize
- * handshake, tool calls, and the host's `notifications/agent_activity` reverse
- * channel all flow through untouched. Reconnects the SSE while stdin is open.
+ * frames → stdout (one JSON per line). Transparent — the initialize handshake,
+ * tool calls, and the host's `notifications/agent_activity` reverse channel all
+ * flow through untouched. Reconnects the receive leg while stdin is open.
+ *
+ * Frames go out one at a time, in the order they were read. A request that does
+ * not get through is answered with a JSON-RPC error, so the client never waits
+ * for a reply that cannot come; a notification is reported on stderr only.
  */
-async function bridge(ep: Endpoints): Promise<void> {
+async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
   const ac = new AbortController();
   let closing = false;
+  const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
+  const key = (id: unknown) => JSON.stringify(id);
 
-  let readyResolve!: () => void;
-  const ready = new Promise<void>((resolve) => { readyResolve = resolve; });
+  // A request gets one answer. `sending` holds the ids of the frame on its way
+  // that have no reply yet; `gaveUp` those we answered with an error although
+  // the relay may still have delivered them.
+  let sending = new Set<string>();
+  const gaveUp = new Set<string>();
+
+  const receive = (frame: Frame): void => {
+    if (frame.id != null && frame.method === undefined) {
+      if (gaveUp.delete(key(frame.id))) {
+        log(`dropping a late reply to request ${key(frame.id)}, already answered with an error`);
+        return;
+      }
+      sending.delete(key(frame.id));
+    }
+    write(frame);
+  };
+
+  let isOpen = false;
+  let openError = "";
+  let opened!: () => void;
+  const open = new Promise<void>((resolve) => { opened = resolve; });
+  const openDeadline = sleep(Math.max(1000, limits.openTimeoutMs));
 
   // Relay → stdout. Long-poll is the CDN-safe path and does not pin a PHP SSE worker.
   void (async () => {
     let attempt = 0;
     while (!closing) {
       try {
-        const opened = await pollOnce(ep.poll, "", 0, ac.signal);
-        const subscriber = opened.subscriber ?? "";
-        for (const raw of opened.frames ?? []) {
-          const frame = typeof raw === "string" ? JSON.parse(raw) as Frame : raw;
-          process.stdout.write(JSON.stringify(frame) + "\n");
-        }
-        readyResolve();
-        await readPoll(
-          ep.poll,
-          subscriber,
-          (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
-          ac.signal,
-        );
-        attempt = 0; // clean end → reconnect immediately
+        const first = await openPoll(ep.poll, limits, ac.signal);
+        framesOf(first).forEach(receive);
+        attempt = 0;
+        isOpen = true;
+        opened();
+        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal);
       } catch (e) {
         if (closing) return;
-        process.stderr.write(
-          `mcp-relay-client: relay ${e instanceof Error ? e.message : String(e)} — reconnecting\n`,
-        );
+        openError = `relay ${reasonOf(e)}`;
+        log(`${openError} — reconnecting`);
       }
       if (closing) return;
-      await new Promise((r) => setTimeout(r, Math.min(5000, 250 * 2 ** attempt++)));
+      await sleep(Math.min(5000, 250 * 2 ** attempt++));
     }
   })();
 
-  // stdin → relay inbox (each line is one JSON-RPC frame).
+  const giveUp = (frame: Frame | Frame[], failure: Failure): void => {
+    log(describe(failure));
+    const errors = requestsOf(frame)
+      .filter((r) => failure.attempts === 0 || sending.has(key(r.id)))
+      .map((r) => errorFor(r, failure));
+    if (failure.outcome === "unknown") for (const e of errors) gaveUp.add(key(e.id));
+    if (errors.length > 0) write(Array.isArray(frame) ? errors : errors[0]);
+  };
+
+  // stdin → relay inbox (each line is one JSON-RPC frame), one at a time.
+  const queue: Array<Frame | Frame[]> = [];
+  let draining: Promise<void> | null = null;
+  const drain = async (): Promise<void> => {
+    for (let frame = queue.shift(); frame !== undefined; frame = queue.shift()) {
+      if (!isOpen) await Promise.race([open, openDeadline]);
+      if (!isOpen) {
+        giveUp(frame, {
+          reason: "not_connected",
+          attempts: 0,
+          outcome: "not_accepted",
+          message: `the receive leg is not open, so ${methodOf(frame)} was not sent.`,
+          detail: openError,
+        });
+        continue;
+      }
+      sending = new Set(requestsOf(frame).map((r) => key(r.id)));
+      for (const id of sending) gaveUp.delete(id); // the client is using this id again
+      const failure = await sendFrame(ep.inbox, frame, limits, log);
+      if (failure) giveUp(frame, failure);
+      sending = new Set();
+    }
+    draining = null;
+  };
+
   const rl = createInterface({ input: process.stdin });
-  rl.on("line", async (line) => {
+  rl.on("line", (line) => {
     const t = line.trim();
     if (!t) return;
-    let frame: Frame;
+    let frame: Frame | Frame[];
     try {
       frame = JSON.parse(t);
     } catch {
-      process.stderr.write("mcp-relay-client: skipping non-JSON stdin line\n");
+      log("skipping non-JSON stdin line");
       return;
     }
-    await ready;
-    post(ep.inbox, frame).catch((e) =>
-      process.stderr.write(`mcp-relay-client: inbox POST failed: ${e}\n`),
-    );
+    if (frame === null || typeof frame !== "object") {
+      log("skipping a stdin line that is not a JSON-RPC frame");
+      return;
+    }
+    if (draining && queue.length >= limits.queue) {
+      giveUp(frame, {
+        reason: "queue_full",
+        attempts: 0,
+        outcome: "not_accepted",
+        message: `the send queue is full (${queue.length} waiting), so ${methodOf(frame)} was not sent. It is safe to send it again.`,
+      });
+      return;
+    }
+    queue.push(frame);
+    draining ??= drain();
   });
 
-  process.stderr.write(`mcp-relay-client: bridging session ${ep.session} (Ctrl-C to stop)\n`);
+  log(`bridging session ${ep.session} (Ctrl-C to stop)`);
 
   await new Promise<void>((resolve) => {
+    // stdin EOF → client disconnected. What it already sent still goes out.
+    rl.on("close", () => void Promise.resolve(draining).then(() => resolve()));
     const stop = () => {
-      closing = true;
-      ac.abort();
-      rl.close();
+      if (draining) log(`stopped with ${queue.length + 1} frame(s) unsent or unconfirmed`);
       resolve();
     };
-    rl.on("close", stop); // stdin EOF → client disconnected
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
   });
+  closing = true;
+  ac.abort();
+  await print("");
+  process.exit(0);
 }
 
 /** One-shot request/response over the relay (tools | call | send). */
-async function command(ep: Endpoints, cmd: string, rest: string[]): Promise<void> {
+async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[]): Promise<void> {
   const ac = new AbortController();
   const pending = new Map<number | string, (f: Frame) => void>();
 
-  const opened = await pollOnce(ep.poll, "", 0, ac.signal);
+  const opened = await openPoll(ep.poll, limits, ac.signal).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
   readPoll(
     ep.poll,
     opened.subscriber ?? "",
@@ -250,16 +313,27 @@ async function command(ep: Endpoints, cmd: string, rest: string[]): Promise<void
     ac.signal,
   ).catch(() => {});
 
-  const awaitId = (id: number | string, timeout = 15000): Promise<Frame | null> =>
-    new Promise((resolve) => {
-      pending.set(id, resolve);
-      setTimeout(() => {
-        if (pending.delete(id)) resolve(null);
-      }, timeout);
-    });
+  // Send one frame, or report why not and exit.
+  const post = async (frame: Frame, settled: () => boolean = () => false): Promise<void> => {
+    const failure = await sendFrame(ep.inbox, frame, limits, log, settled);
+    if (!failure || settled()) return;
+    const [failed] = requestsOf(frame);
+    if (failed) await print(JSON.stringify(errorFor(failed, failure), null, 2) + "\n");
+    die(describe(failure));
+  };
 
-  const initializeResult = awaitId(1);
-  await post(ep.inbox, {
+  // Send a request and wait for its reply. The wait starts once the relay has
+  // accepted it. A human taking control meanwhile settles it, which stops a resend.
+  const request = async (frame: Frame, timeout = 15000): Promise<Frame | null> => {
+    const id = frame.id!;
+    const reply = new Promise<Frame>((resolve) => pending.set(id, resolve));
+    await post(frame, () => !pending.has(id));
+    const answer = await Promise.race([reply, sleep(timeout).then(() => null)]);
+    pending.delete(id);
+    return answer;
+  };
+
+  const initialized = await request({
     jsonrpc: "2.0",
     id: 1,
     method: "initialize",
@@ -272,16 +346,14 @@ async function command(ep: Endpoints, cmd: string, rest: string[]): Promise<void
       clientInfo: { name: "mcp-relay-client", version: VERSION },
     },
   });
-  if ((await initializeResult) === null) {
+  if (initialized === null) {
     die("no response — is the session live and the host connected?");
   }
-  await post(ep.inbox, { jsonrpc: "2.0", method: "notifications/initialized" });
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
 
   let result: Frame | null;
   if (cmd === "tools") {
-    const response = awaitId(2);
-    await post(ep.inbox, { jsonrpc: "2.0", id: 2, method: "tools/list" });
-    result = await response;
+    result = await request({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   } else if (cmd === "call") {
     const name = rest[0];
     if (!name) die("usage: <url> call <name> ['<json-args>']");
@@ -293,9 +365,7 @@ async function command(ep: Endpoints, cmd: string, rest: string[]): Promise<void
         die("call arguments must be valid JSON");
       }
     }
-    const response = awaitId(3);
-    await post(ep.inbox, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } });
-    result = await response;
+    result = await request({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } });
   } else if (cmd === "send") {
     if (!rest[0]) die("usage: <url> send '<jsonrpc-frame>'");
     let frame: Frame;
@@ -304,27 +374,30 @@ async function command(ep: Endpoints, cmd: string, rest: string[]): Promise<void
     } catch {
       die("send frame must be valid JSON");
     }
-    const response = frame.id != null ? awaitId(frame.id) : null;
-    await post(ep.inbox, frame);
-    result = response ? await response : null;
+    if (frame?.id != null) {
+      result = await request(frame);
+    } else {
+      await post(frame);
+      result = null;
+    }
   } else {
     die(`unknown command: ${cmd} (use tools | call | send | watch, or omit for the stdio bridge)`);
   }
 
-  process.stdout.write((result != null ? JSON.stringify(result, null, 2) : "(no response)") + "\n");
+  await print((result != null ? JSON.stringify(result, null, 2) : "(no response)") + "\n");
   ac.abort();
   process.exit(0);
 }
 
 /** Stream every frame the host emits (debugging / observing). */
-async function watch(ep: Endpoints): Promise<void> {
+async function watch(ep: Endpoints, limits: Limits): Promise<void> {
   const ac = new AbortController();
   process.stderr.write(`mcp-relay-client: watching session ${ep.session} (Ctrl-C to stop)\n`);
   process.on("SIGINT", () => {
     ac.abort();
     process.exit(0);
   });
-  const opened = await pollOnce(ep.poll, "", 0, ac.signal);
+  const opened = await openPoll(ep.poll, limits, ac.signal);
   await readPoll(
     ep.poll,
     opened.subscriber ?? "",
@@ -348,12 +421,14 @@ async function main(): Promise<void> {
   let token: string | undefined = process.env.MCP_TOKEN;
   let relayPath: string | undefined = process.env.MCP_RELAY_PATH;
   let insecure = !!process.env.MCP_INSECURE;
+  const settings = { ...process.env };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--token") token = argv[++i];
     else if (a === "--relay") relayPath = argv[++i];
     else if (a === "--insecure") insecure = true;
+    else if (LIMIT_FLAGS.has(a)) settings[LIMIT_FLAGS.get(a)!] = argv[++i] ?? "nothing";
     else positional.push(a);
   }
 
@@ -366,11 +441,12 @@ async function main(): Promise<void> {
   // Self-signed certs (local dev). Must be set before any fetch.
   if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
+  const limits = readLimits(settings);
   const ep = endpoints(url, { token, relayPath });
 
-  if (!cmd) return bridge(ep); // default: stdio MCP server bridge
-  if (cmd === "watch") return watch(ep);
-  return command(ep, cmd, rest);
+  if (!cmd) return bridge(ep, limits); // default: stdio MCP server bridge
+  if (cmd === "watch") return watch(ep, limits);
+  return command(ep, limits, cmd, rest);
 }
 
-main().catch((e) => die(e instanceof Error ? e.message : String(e)));
+main().catch((e) => die(reasonOf(e)));
