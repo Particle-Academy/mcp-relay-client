@@ -16,6 +16,9 @@ export type Frame = {
   params?: unknown;
 };
 
+/** A diagnostic assembled locally without an address or credential. */
+export class RelayClientError extends Error {}
+
 /** Every limit: its env var (the flag is derived from it), default and smallest value. */
 const SETTINGS = {
   attempts: ["MCP_SEND_ATTEMPTS", 5, 1],
@@ -39,7 +42,7 @@ export function readLimits(values: Record<string, string | undefined>): Limits {
   const read = ([env, fallback, smallest]: readonly [string, number, number]): number => {
     const raw = values[env] || String(fallback);
     if (!/^[0-9]{1,9}$/.test(raw) || Number(raw) < smallest) {
-      throw new Error(`${env} (${flagOf(env)}) must be a whole number from ${smallest} to 999999999, not '${raw}'`);
+      throw new RelayClientError(`${env} (${flagOf(env)}) must be a whole number from ${smallest} to 999999999`);
     }
     return Number(raw);
   };
@@ -72,8 +75,11 @@ export function hint(status: number): string {
 
 /** fetch() reports most failures as a bare "fetch failed", with the reason in `cause`. */
 export function reasonOf(e: unknown): string {
-  const cause = (e as { cause?: { code?: string; message?: string } } | undefined)?.cause;
-  return cause?.code || cause?.message || (e instanceof Error ? e.message : String(e));
+  const refusal = e instanceof Error && /^(refused the receive leg|the relay refused the event stream) \(HTTP ([0-9]{3})\)/.exec(e.message);
+  if (refusal) return `${refusal[1]} (HTTP ${refusal[2]}) ${hint(Number(refusal[2]))}`.trim();
+  const cause = (e as { cause?: { code?: string } } | undefined)?.cause;
+  return typeof cause?.code === "string" && /^E[A-Z0-9_]{1,40}$/.test(cause.code)
+    ? cause.code : "network request failed";
 }
 
 /** The wait a Retry-After header asks for, in ms; 0 when there is none we can read. */
@@ -99,6 +105,7 @@ export async function sendFrame(
   note: (message: string) => void,
   /** Checked after each wait: true means the frame is no longer wanted. */
   cancelled: () => boolean = () => false,
+  headers: Record<string, string> = {},
 ): Promise<Failure | null> {
   const method = methodOf(frame);
   for (let attempts = 1; ; attempts++) {
@@ -106,7 +113,7 @@ export async function sendFrame(
     try {
       res = await fetch(inbox, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify(frame),
         redirect: "manual", // following one would send the frame a second time
         signal: AbortSignal.timeout(limits.sendTimeoutMs),

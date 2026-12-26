@@ -20,6 +20,18 @@ live browser surface**.
 
 ## Zero-install (npx) — recommended
 
+Unreleased header transport: all five clients still read existing fragment
+links (preferred) and query links, but send the credential in a Bearer header,
+not in the inbox/events/poll addresses. They require a header-capable relay;
+there is no automatic query fallback to an older relay. A wrong credential is
+refused without a second credential-bearing attempt. The relay must permit
+Authorization through its CORS policy for browser callers.
+
+The endpoint resolver and `--print-endpoints` include a separate `headers`
+object. That explicit conformance/debug output contains the credential: treat
+it as secret. Normal network errors and warnings omit the token and full
+request address. Do not log endpoint objects.
+
 No download, no install. The package is the bin:
 
 ```bash

@@ -1,7 +1,8 @@
 // Pure URL → relay-endpoint resolution. Kept dependency-free + side-effect-free
 // so it's unit-testable without touching the network.
+import { RelayClientError } from "./relay-sender.js";
 
-export type Endpoints = { session: string; inbox: string; events: string; poll: string };
+export type Endpoints = { session: string; inbox: string; events: string; poll: string; headers: { authorization: string } };
 
 export type EndpointOptions = {
   /** Explicit token; falls back to token=/key= in the URL's fragment, then its query. */
@@ -24,7 +25,9 @@ export type EndpointOptions = {
  * and POSTs its own frames to `inbox`.
  */
 export function endpoints(rawUrl: string, opts: EndpointOptions = {}): Endpoints {
-  const u = new URL(rawUrl);
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { throw new RelayClientError("invalid relay address"); }
+  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password) throw new RelayClientError("invalid relay address");
   const relayPath = (opts.relayPath ?? "agent-relay").replace(/^\/|\/$/g, "");
   // The fragment first: `buildShareUrl` puts the session and token there because
   // a fragment is never sent to a server. Each value falls back to the query.
@@ -48,14 +51,15 @@ export function endpoints(rawUrl: string, opts: EndpointOptions = {}): Endpoints
     base = u.origin + segs.slice(0, -1).map((s) => "/" + s).join("");
   }
 
-  if (!token) throw new Error("no token in URL and --token / MCP_TOKEN unset");
-  if (!session) throw new Error("could not determine session id from URL");
+  if (!token) throw new RelayClientError("no token in URL and --token / MCP_TOKEN unset");
+  if (!/^[A-Za-z0-9._~+\/-]+=*$/.test(token)) throw new RelayClientError("invalid relay token for a Bearer header");
+  if (!session) throw new RelayClientError("could not determine session id from URL");
 
-  const auth = `token=${encodeURIComponent(token)}`;
   return {
     session,
-    inbox: `${base}/${session}/inbox?${auth}`,
-    events: `${base}/${session}/events?${auth}&direction=outbound`,
-    poll: `${base}/${session}/poll?${auth}&direction=outbound`,
+    inbox: `${base}/${session}/inbox`,
+    events: `${base}/${session}/events?direction=outbound`,
+    poll: `${base}/${session}/poll?direction=outbound`,
+    headers: { authorization: `Bearer ${token}` },
   };
 }

@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING, unreleased:** all five clients parse existing fragment and query links but send the credential in `Authorization: Bearer`, separately from the request addresses. Endpoint resolution returns an additional `headers` object. A header-capable relay is required: there is no automatic query fallback, so an older query-only relay refuses a new client. Release remains coordinated with the relay change.
+- Network diagnostics omit credentials and full request addresses; local configuration refusals still name the setting. Header requests do not follow redirects.
+
 ## [0.5.1] - 2026-12-26
 
 The `connect.*` files are downloads, not part of the npm package: to get this

@@ -19,6 +19,7 @@ import {
   LIMIT_FLAGS,
   methodOf,
   readLimits,
+  RelayClientError,
   reasonOf,
   requestsOf,
   sendFrame,
@@ -92,9 +93,9 @@ const print = (text: string): Promise<void> => new Promise((done) => process.std
 
 type PollPayload = { subscriber?: string; frames?: Array<Frame | string> };
 
-async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal): Promise<PollPayload> {
+async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal, headers: Record<string, string>): Promise<PollPayload> {
   const suffix = `${url}&wait=${wait}${subscriber ? `&subscriber=${encodeURIComponent(subscriber)}` : ""}`;
-  const res = await fetch(suffix, { signal, headers: { accept: "application/json", "cache-control": "no-cache" } });
+  const res = await fetch(suffix, { signal, redirect: "manual", headers: { ...headers, accept: "application/json", "cache-control": "no-cache" } });
   if (!res.ok) {
     const why = hint(res.status);
     throw new Error(`refused the receive leg (HTTP ${res.status})${why ? `: ${why}` : ""}`);
@@ -103,8 +104,8 @@ async function pollOnce(url: string, subscriber: string, wait: number, signal: A
 }
 
 /** The receive leg is open once the relay has given us a subscriber. */
-function openPoll(url: string, limits: Limits, signal: AbortSignal): Promise<PollPayload> {
-  return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]));
+function openPoll(url: string, limits: Limits, signal: AbortSignal, headers: Record<string, string>): Promise<PollPayload> {
+  return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]), headers);
 }
 
 /** The JSON-RPC frames of a poll. Anything else is dropped: stdout carries JSON-RPC only. */
@@ -127,10 +128,11 @@ async function readPoll(
   subscriber: string,
   onFrame: (frame: Frame) => void,
   signal: AbortSignal,
+  headers: Record<string, string>,
 ): Promise<void> {
   let current = subscriber;
   while (!signal.aborted) {
-    const payload = await pollOnce(url, current, 20_000, signal);
+    const payload = await pollOnce(url, current, 20_000, signal, headers);
     current = payload.subscriber ?? current;
     framesOf(payload).forEach(onFrame);
   }
@@ -180,12 +182,12 @@ async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
     let attempt = 0;
     while (!closing) {
       try {
-        const first = await openPoll(ep.poll, limits, ac.signal);
+        const first = await openPoll(ep.poll, limits, ac.signal, ep.headers);
         framesOf(first).forEach(receive);
         attempt = 0;
         isOpen = true;
         opened();
-        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal);
+        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal, ep.headers);
       } catch (e) {
         if (closing) return;
         openError = `relay ${reasonOf(e)}`;
@@ -223,7 +225,7 @@ async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
       }
       sending = new Set(requestsOf(frame).map((r) => key(r.id)));
       for (const id of sending) gaveUp.delete(id); // the client is using this id again
-      const failure = await sendFrame(ep.inbox, frame, limits, log);
+      const failure = await sendFrame(ep.inbox, frame, limits, log, undefined, ep.headers);
       if (failure) giveUp(frame, failure);
       sending = new Set();
     }
@@ -281,7 +283,7 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
   const ac = new AbortController();
   const pending = new Map<number | string, (f: Frame) => void>();
 
-  const opened = await openPoll(ep.poll, limits, ac.signal).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
+  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
   readPoll(
     ep.poll,
     opened.subscriber ?? "",
@@ -311,11 +313,12 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
       }
     },
     ac.signal,
+    ep.headers,
   ).catch(() => {});
 
   // Send one frame, or report why not and exit.
   const post = async (frame: Frame, settled: () => boolean = () => false): Promise<void> => {
-    const failure = await sendFrame(ep.inbox, frame, limits, log, settled);
+    const failure = await sendFrame(ep.inbox, frame, limits, log, settled, ep.headers);
     if (!failure || settled()) return;
     const [failed] = requestsOf(frame);
     if (failed) await print(JSON.stringify(errorFor(failed, failure), null, 2) + "\n");
@@ -381,7 +384,7 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
       result = null;
     }
   } else {
-    die(`unknown command: ${cmd} (use tools | call | send | watch, or omit for the stdio bridge)`);
+    die("unknown command (use tools | call | send | watch, or omit for the stdio bridge)");
   }
 
   await print((result != null ? JSON.stringify(result, null, 2) : "(no response)") + "\n");
@@ -397,12 +400,13 @@ async function watch(ep: Endpoints, limits: Limits): Promise<void> {
     ac.abort();
     process.exit(0);
   });
-  const opened = await openPoll(ep.poll, limits, ac.signal);
+  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers);
   await readPoll(
     ep.poll,
     opened.subscriber ?? "",
     (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
     ac.signal,
+    ep.headers,
   );
 }
 
@@ -449,4 +453,4 @@ async function main(): Promise<void> {
   return command(ep, limits, cmd, rest);
 }
 
-main().catch((e) => die(reasonOf(e)));
+main().catch((e) => die(e instanceof RelayClientError ? e.message : reasonOf(e)));

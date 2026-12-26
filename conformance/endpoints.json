@@ -11,9 +11,12 @@
       "url": "https://ui.particle.academy/agent-playground?session=ABC&token=XYZ",
       "expect": {
         "session": "ABC",
-        "inbox": "https://ui.particle.academy/agent-relay/ABC/inbox?token=XYZ",
-        "events": "https://ui.particle.academy/agent-relay/ABC/events?token=XYZ&direction=outbound",
-        "poll": "https://ui.particle.academy/agent-relay/ABC/poll?token=XYZ&direction=outbound"
+        "inbox": "https://ui.particle.academy/agent-relay/ABC/inbox",
+        "events": "https://ui.particle.academy/agent-relay/ABC/events?direction=outbound",
+        "poll": "https://ui.particle.academy/agent-relay/ABC/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer XYZ"
+        }
       }
     },
     {
@@ -21,9 +24,12 @@
       "url": "https://x.test/?session=S1&key=K1",
       "expect": {
         "session": "S1",
-        "inbox": "https://x.test/agent-relay/S1/inbox?token=K1",
-        "events": "https://x.test/agent-relay/S1/events?token=K1&direction=outbound",
-        "poll": "https://x.test/agent-relay/S1/poll?token=K1&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S1/inbox",
+        "events": "https://x.test/agent-relay/S1/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S1/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer K1"
+        }
       }
     },
     {
@@ -31,9 +37,12 @@
       "url": "https://x.test/whiteboard-share/S2/events?token=T2",
       "expect": {
         "session": "S2",
-        "inbox": "https://x.test/whiteboard-share/S2/inbox?token=T2",
-        "events": "https://x.test/whiteboard-share/S2/events?token=T2&direction=outbound",
-        "poll": "https://x.test/whiteboard-share/S2/poll?token=T2&direction=outbound"
+        "inbox": "https://x.test/whiteboard-share/S2/inbox",
+        "events": "https://x.test/whiteboard-share/S2/events?direction=outbound",
+        "poll": "https://x.test/whiteboard-share/S2/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T2"
+        }
       }
     },
     {
@@ -41,20 +50,28 @@
       "url": "https://x.test/agent-relay/S3?token=T3",
       "expect": {
         "session": "S3",
-        "inbox": "https://x.test/agent-relay/S3/inbox?token=T3",
-        "events": "https://x.test/agent-relay/S3/events?token=T3&direction=outbound",
-        "poll": "https://x.test/agent-relay/S3/poll?token=T3&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S3/inbox",
+        "events": "https://x.test/agent-relay/S3/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S3/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T3"
+        }
       }
     },
     {
       "name": "explicit relayPath overrides the default",
       "url": "https://x.test/?session=S4&token=T4",
-      "options": { "relayPath": "custom-relay" },
+      "options": {
+        "relayPath": "custom-relay"
+      },
       "expect": {
         "session": "S4",
-        "inbox": "https://x.test/custom-relay/S4/inbox?token=T4",
-        "events": "https://x.test/custom-relay/S4/events?token=T4&direction=outbound",
-        "poll": "https://x.test/custom-relay/S4/poll?token=T4&direction=outbound"
+        "inbox": "https://x.test/custom-relay/S4/inbox",
+        "events": "https://x.test/custom-relay/S4/events?direction=outbound",
+        "poll": "https://x.test/custom-relay/S4/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T4"
+        }
       }
     },
     {
@@ -62,9 +79,12 @@
       "url": "https://x.test/?session=S5&token=a%2Fb%2Bc",
       "expect": {
         "session": "S5",
-        "inbox": "https://x.test/agent-relay/S5/inbox?token=a%2Fb%2Bc",
-        "events": "https://x.test/agent-relay/S5/events?token=a%2Fb%2Bc&direction=outbound",
-        "poll": "https://x.test/agent-relay/S5/poll?token=a%2Fb%2Bc&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S5/inbox",
+        "events": "https://x.test/agent-relay/S5/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S5/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer a/b+c"
+        }
       }
     },
     {
@@ -72,9 +92,12 @@
       "url": "https://x.test/play#session=S8&token=T8",
       "expect": {
         "session": "S8",
-        "inbox": "https://x.test/agent-relay/S8/inbox?token=T8",
-        "events": "https://x.test/agent-relay/S8/events?token=T8&direction=outbound",
-        "poll": "https://x.test/agent-relay/S8/poll?token=T8&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S8/inbox",
+        "events": "https://x.test/agent-relay/S8/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S8/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T8"
+        }
       }
     },
     {
@@ -82,9 +105,12 @@
       "url": "https://x.test/play?session=OLD&token=OLD#session=S9&token=T9",
       "expect": {
         "session": "S9",
-        "inbox": "https://x.test/agent-relay/S9/inbox?token=T9",
-        "events": "https://x.test/agent-relay/S9/events?token=T9&direction=outbound",
-        "poll": "https://x.test/agent-relay/S9/poll?token=T9&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S9/inbox",
+        "events": "https://x.test/agent-relay/S9/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S9/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T9"
+        }
       }
     },
     {
@@ -92,9 +118,12 @@
       "url": "https://x.test/?session=S10&token=OLD#key=T10",
       "expect": {
         "session": "S10",
-        "inbox": "https://x.test/agent-relay/S10/inbox?token=T10",
-        "events": "https://x.test/agent-relay/S10/events?token=T10&direction=outbound",
-        "poll": "https://x.test/agent-relay/S10/poll?token=T10&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S10/inbox",
+        "events": "https://x.test/agent-relay/S10/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S10/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T10"
+        }
       }
     },
     {
@@ -102,9 +131,12 @@
       "url": "https://x.test/?session=S11#token=T11",
       "expect": {
         "session": "S11",
-        "inbox": "https://x.test/agent-relay/S11/inbox?token=T11",
-        "events": "https://x.test/agent-relay/S11/events?token=T11&direction=outbound",
-        "poll": "https://x.test/agent-relay/S11/poll?token=T11&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S11/inbox",
+        "events": "https://x.test/agent-relay/S11/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S11/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T11"
+        }
       }
     },
     {
@@ -112,9 +144,12 @@
       "url": "https://x.test/whiteboard-share/S12/inbox#token=T12",
       "expect": {
         "session": "S12",
-        "inbox": "https://x.test/whiteboard-share/S12/inbox?token=T12",
-        "events": "https://x.test/whiteboard-share/S12/events?token=T12&direction=outbound",
-        "poll": "https://x.test/whiteboard-share/S12/poll?token=T12&direction=outbound"
+        "inbox": "https://x.test/whiteboard-share/S12/inbox",
+        "events": "https://x.test/whiteboard-share/S12/events?direction=outbound",
+        "poll": "https://x.test/whiteboard-share/S12/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T12"
+        }
       }
     },
     {
@@ -122,9 +157,12 @@
       "url": "https://x.test/?session=S13&token=T13#section-2",
       "expect": {
         "session": "S13",
-        "inbox": "https://x.test/agent-relay/S13/inbox?token=T13",
-        "events": "https://x.test/agent-relay/S13/events?token=T13&direction=outbound",
-        "poll": "https://x.test/agent-relay/S13/poll?token=T13&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S13/inbox",
+        "events": "https://x.test/agent-relay/S13/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S13/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T13"
+        }
       }
     },
     {
@@ -132,9 +170,12 @@
       "url": "https://x.test/agent-relay/S14?token=T14#section-2",
       "expect": {
         "session": "S14",
-        "inbox": "https://x.test/agent-relay/S14/inbox?token=T14",
-        "events": "https://x.test/agent-relay/S14/events?token=T14&direction=outbound",
-        "poll": "https://x.test/agent-relay/S14/poll?token=T14&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S14/inbox",
+        "events": "https://x.test/agent-relay/S14/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S14/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T14"
+        }
       }
     },
     {
@@ -142,9 +183,12 @@
       "url": "https://x.test/?session=S15&token=T15#session=&token=",
       "expect": {
         "session": "S15",
-        "inbox": "https://x.test/agent-relay/S15/inbox?token=T15",
-        "events": "https://x.test/agent-relay/S15/events?token=T15&direction=outbound",
-        "poll": "https://x.test/agent-relay/S15/poll?token=T15&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S15/inbox",
+        "events": "https://x.test/agent-relay/S15/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S15/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T15"
+        }
       }
     },
     {
@@ -152,9 +196,12 @@
       "url": "https://x.test/#session=S16&token=a%2Fb%2Bc",
       "expect": {
         "session": "S16",
-        "inbox": "https://x.test/agent-relay/S16/inbox?token=a%2Fb%2Bc",
-        "events": "https://x.test/agent-relay/S16/events?token=a%2Fb%2Bc&direction=outbound",
-        "poll": "https://x.test/agent-relay/S16/poll?token=a%2Fb%2Bc&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S16/inbox",
+        "events": "https://x.test/agent-relay/S16/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S16/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer a/b+c"
+        }
       }
     },
     {
@@ -162,9 +209,12 @@
       "url": "https://x.test/agent-relay/S17?token=T17#x?session=BAD&y=1",
       "expect": {
         "session": "S17",
-        "inbox": "https://x.test/agent-relay/S17/inbox?token=T17",
-        "events": "https://x.test/agent-relay/S17/events?token=T17&direction=outbound",
-        "poll": "https://x.test/agent-relay/S17/poll?token=T17&direction=outbound"
+        "inbox": "https://x.test/agent-relay/S17/inbox",
+        "events": "https://x.test/agent-relay/S17/events?direction=outbound",
+        "poll": "https://x.test/agent-relay/S17/poll?direction=outbound",
+        "headers": {
+          "authorization": "Bearer T17"
+        }
       }
     }
   ],

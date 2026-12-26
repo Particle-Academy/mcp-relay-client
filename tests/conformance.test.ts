@@ -6,7 +6,7 @@ type Case = {
   name: string;
   url: string;
   options?: { relayPath?: string; token?: string };
-  expect: { session: string; inbox: string; events: string; poll: string };
+  expect: { session: string; inbox: string; events: string; poll: string; headers: { authorization: string } };
 };
 type ErrorCase = { name: string; url: string; expectErrorContains: string };
 
@@ -45,6 +45,7 @@ describe("conformance/endpoints.json — TypeScript library", () => {
     expect(ep.inbox).toBe(c.expect.inbox);
     expect(ep.events).toBe(c.expect.events);
     expect(ep.poll).toBe(c.expect.poll);
+    expect(ep.headers).toEqual(c.expect.headers);
   });
 
   it.each(fixtures.errors)("$name", (c) => {

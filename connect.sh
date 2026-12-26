@@ -62,6 +62,23 @@ for from in "$FRAG" "$QUERY"; do
   [ -z "$TOKEN" ] && TOKEN="$(param key "$from")"
 done
 [ -z "$TOKEN" ] && { echo "error: no token in URL and MCP_TOKEN unset" >&2; exit 2; }
+decode_token() {
+  local source="${1//+/ }" result="" byte
+  while [ -n "$source" ]; do
+    if [[ "$source" =~ ^%([A-Fa-f0-9]{2}) ]]; then
+      [ "${BASH_REMATCH[1]}" != 00 ] || return 1
+      printf -v byte '%b' "\\x${BASH_REMATCH[1]}"
+      result+="$byte"; source="${source:3}"
+    else
+      result+="${source:0:1}"; source="${source:1}"
+    fi
+  done
+  printf '%s' "$result"
+}
+if [ -z "${MCP_TOKEN:-}" ]; then
+  TOKEN=$(decode_token "$TOKEN") || { echo "error: invalid relay token" >&2; exit 2; }
+fi
+[[ "$TOKEN" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] || { echo "error: invalid relay token for a Bearer header" >&2; exit 2; }
 
 # session + base relay URL
 SESSION="$(param session "$FRAG")"
@@ -77,19 +94,18 @@ else
 fi
 [ -z "$SESSION" ] && { echo "error: could not determine session from URL" >&2; exit 2; }
 
-INBOX="$BASE/$SESSION/inbox?token=$TOKEN"
-EVENTS="$BASE/$SESSION/events?token=$TOKEN&direction=outbound"
+INBOX="$BASE/$SESSION/inbox"
+EVENTS="$BASE/$SESSION/events?direction=outbound"
 # The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a client
 # that only knows about $EVENTS silently receives nothing from behind it.
-POLL="$BASE/$SESSION/poll?token=$TOKEN&direction=outbound"
+POLL="$BASE/$SESSION/poll?direction=outbound"
 
 # Conformance hook: print the resolved endpoints and exit, so this script can be
 # asserted against conformance/endpoints.json in CI like every other
 # implementation of this contract. Without it the shell client is never executed
 # by any test and drifts freely, which is what happened.
 if [ "$CMD" = "--print-endpoints" ]; then
-  printf '{"session":"%s","inbox":"%s","events":"%s","poll":"%s"}
-'     "$SESSION" "$INBOX" "$EVENTS" "$POLL"
+  printf '{"session":"%s","inbox":"%s","events":"%s","poll":"%s","headers":{"authorization":"Bearer %s"}}\n' "$SESSION" "$INBOX" "$EVENTS" "$POLL" "$TOKEN"
   exit 0
 fi
 
@@ -115,7 +131,7 @@ seconds() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; } # from ms
 
 # MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
 # The rest overrides a ~/.curlrc: curl must never resend a frame on its own.
-CURL_OPTS=(-sS --retry 0 --no-location); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
+CURL_OPTS=(-sS --retry 0 --no-location -H "Authorization: Bearer $TOKEN"); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
 
 WORK=$(mktemp -d)
 SSE_FILE="$WORK/events"
@@ -126,7 +142,7 @@ cleanup() { [ -n "${SSE_PID:-}" ] && kill "$SSE_PID" 2>/dev/null; [ -n "${WORK:-
 trap cleanup EXIT
 # -i puts the response headers in the file too, which is how wait_open knows the
 # relay has answered before the first event arrives.
-curl "${CURL_OPTS[@]}" --suppress-connect-headers -iN "$EVENTS" > "$SSE_FILE" 2>"$WORK/events.err" & SSE_PID=$!
+curl -q "${CURL_OPTS[@]}" --suppress-connect-headers -iN "$EVENTS" > "$SSE_FILE" 2>"$WORK/events.err" & SSE_PID=$!
 
 hint() { # $1=HTTP status — what it usually means
   case "$1" in
@@ -148,7 +164,7 @@ wait_open() {
       return 1
     fi
     if ! kill -0 "$SSE_PID" 2>/dev/null; then
-      echo "error: could not open the event stream ($(head -1 "$WORK/events.err")). Nothing was sent." >&2
+      echo "error: could not open the event stream. Nothing was sent." >&2
       return 1
     fi
     if [ "$waited" -ge "$OPEN_TIMEOUT_MS" ]; then
@@ -201,7 +217,7 @@ post() { # $1=frame $2=its id as JSON, empty for a notification
   [[ "$frame" =~ \"method\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_./$-]+)\" ]] && method="${BASH_REMATCH[1]}"
   while :; do
     : > "$WORK/head"; : > "$WORK/body"; rc=0
-    code=$(curl "${CURL_OPTS[@]}" --max-time "$(seconds "$SEND_TIMEOUT_MS")" \
+    code=$(curl -q "${CURL_OPTS[@]}" --max-time "$(seconds "$SEND_TIMEOUT_MS")" \
       -D "$WORK/head" -o "$WORK/body" -w '%{http_code}' \
       -X POST "$INBOX" -H 'content-type: application/json' -d "$frame" 2>"$WORK/err") || rc=$?
     case "$code" in
@@ -211,7 +227,7 @@ post() { # $1=frame $2=its id as JSON, empty for a notification
         if [ "$rc" -eq 28 ]; then
           fail timeout "" "$attempt" unknown "$method" "$id" "no answer to $method within $SEND_TIMEOUT_MS ms. $unknown"
         else
-          fail network "" "$attempt" unknown "$method" "$id" "the connection failed while sending $method. $unknown" "$(head -1 "$WORK/err")"
+          fail network "" "$attempt" unknown "$method" "$id" "the connection failed while sending $method. $unknown" "network request failed"
         fi
         return 1 ;;
     esac
@@ -353,5 +369,5 @@ case "$CMD" in
     post "$FRAME" "$ID" || exit 1
     [ -n "$ID" ] && { emit "$ID"; } || { sleep 1; echo "(sent; no id to await)"; } ;;
   *)
-    echo "unknown command: $CMD (use tools|call|send|watch)" >&2; exit 2 ;;
+    echo "unknown command (use tools|call|send|watch)" >&2; exit 2 ;;
 esac

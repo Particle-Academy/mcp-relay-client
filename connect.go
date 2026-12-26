@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,23 +100,18 @@ func hint(status int) string {
 	return ""
 }
 
-// reasonOf drops the *url.Error wrapper, whose text carries the URL and with it
-// the token.
+// Network errors can include request addresses. Report only a safe category.
 func reasonOf(err error) string {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Err.Error()
-	}
-	return err.Error()
+	return "network request failed"
 }
 
 const unknown = "Whether it was accepted is unknown, so it was not sent again."
 
-func endpoints(raw string) (session, inbox, events, poll string) {
+func endpoints(raw string) (session, inbox, events, poll, authorization string) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		// reasonOf, not err.Error(): the latter repeats the whole URL, token included.
-		die("bad url: " + reasonOf(err))
+		die("invalid relay address")
 	}
 	// The fragment first: share links put the session and token there because a
 	// fragment is never sent to a server. Each value falls back to the query.
@@ -159,16 +155,16 @@ func endpoints(raw string) (session, inbox, events, poll string) {
 	if session == "" {
 		die("could not determine session from URL")
 	}
-	// Re-ENCODE: u.Query().Get decoded it, so emitting it raw turns a token
-	// containing "+" into a space server-side and "/" into a path separator.
-	// The TypeScript library uses encodeURIComponent here; this is the same
-	// thing, and the shared fixture table is what caught the difference.
-	tok := url.QueryEscape(token)
-	inbox = fmt.Sprintf("%s/%s/inbox?token=%s", base, session, tok)
-	events = fmt.Sprintf("%s/%s/events?token=%s&direction=outbound", base, session, tok)
+	// URL parsing decoded the credential. Keep it separate from every endpoint.
+	if !regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`).MatchString(token) {
+		die("invalid relay token for a Bearer header")
+	}
+	authorization = "Bearer " + token
+	inbox = fmt.Sprintf("%s/%s/inbox", base, session)
+	events = fmt.Sprintf("%s/%s/events?direction=outbound", base, session)
 	// The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a client
 	// that only knows about events silently receives nothing from behind it.
-	poll = fmt.Sprintf("%s/%s/poll?token=%s&direction=outbound", base, session, tok)
+	poll = fmt.Sprintf("%s/%s/poll?direction=outbound", base, session)
 	return
 }
 
@@ -176,6 +172,7 @@ type frame map[string]any
 
 type relay struct {
 	inbox, events string
+	authorization string
 	client        *http.Client // the receive stream: no timeout
 	sender        *http.Client // one POST at a time
 	mu            sync.Mutex
@@ -186,13 +183,14 @@ type relay struct {
 	attempts, retryBaseMs, retryMaxMs, sendTimeoutMs, openTimeoutMs int
 }
 
-func newRelay(inbox, events string) *relay {
+func newRelay(inbox, events, authorization string) *relay {
 	tr := &http.Transport{}
 	if os.Getenv("MCP_INSECURE") != "" {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	r := &relay{
-		inbox: inbox, events: events, client: &http.Client{Transport: tr}, responses: map[any]frame{},
+		authorization: authorization,
+		inbox:         inbox, events: events, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, responses: map[any]frame{},
 		opened:        make(chan error, 1),
 		attempts:      setting("MCP_SEND_ATTEMPTS", 5, 1),
 		retryBaseMs:   setting("MCP_RETRY_BASE_MS", 500, 0),
@@ -210,7 +208,13 @@ func newRelay(inbox, events string) *relay {
 }
 
 func (r *relay) readSSE() {
-	resp, err := r.client.Get(r.events)
+	req, err := http.NewRequest(http.MethodGet, r.events, nil)
+	if err != nil {
+		r.opened <- errors.New("invalid relay address")
+		return
+	}
+	req.Header.Set("Authorization", r.authorization)
+	resp, err := r.client.Do(req)
 	if err != nil {
 		r.opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err))
 		return
@@ -304,6 +308,7 @@ func (r *relay) post(f frame) {
 			die("bad relay url")
 		}
 		req.Header.Set("content-type", "application/json")
+		req.Header.Set("Authorization", r.authorization)
 		// A fresh connection each time: a reused one can die under the POST and
 		// turn a frame that was never sent into an unknown outcome.
 		req.Close = true
@@ -371,21 +376,22 @@ func main() {
 		os.Exit(2)
 	}
 	url, cmd, rest := args[0], args[1], args[2:]
-	session, inbox, events, poll := endpoints(url)
+	session, inbox, events, poll, authorization := endpoints(url)
 
 	// Conformance hook — resolve and print, so this client can be asserted
 	// against conformance/endpoints.json in CI like every other implementation
 	// of this contract. Without it connect.go is never even COMPILED by any
 	// test, let alone run, and drifts freely — which is what happened.
 	if cmd == "--print-endpoints" {
-		out, _ := json.Marshal(map[string]string{
+		out, _ := json.Marshal(map[string]any{
 			"session": session, "inbox": inbox, "events": events, "poll": poll,
+			"headers": map[string]string{"authorization": authorization},
 		})
 		fmt.Println(string(out))
 		return
 	}
 
-	r := newRelay(inbox, events)
+	r := newRelay(inbox, events, authorization)
 
 	if cmd == "watch" {
 		r.watch = true
@@ -439,7 +445,7 @@ func main() {
 			result = r.await(id, 15*time.Second)
 		}
 	default:
-		die("unknown command: " + cmd + " (use tools|call|send|watch)")
+		die("unknown command (use tools|call|send|watch)")
 	}
 
 	if result == nil {

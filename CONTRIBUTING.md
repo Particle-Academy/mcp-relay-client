@@ -17,6 +17,11 @@ npm run conformance  # every single-file client against the shared table
 
 ## Five implementations, one table
 
+On Windows, use Git Bash for shell checks, never the WSL `bash` shim. The
+header transport process tests accept `GIT_BASH` to select that executable;
+the conformance runner uses `bash` from PATH. Keep temporary and Go cache
+directories in your isolated workspace.
+
 This repo ships five implementations of one contract: `src/endpoints.ts` plus
 `connect.sh`, `connect.py`, `connect.go` and `connect.ts`. They were
 hand-transliterated in one commit and then diverged, because nothing asserted

@@ -67,6 +67,10 @@ served by `@particle-academy/agent-integrations`.
 - **The token is the only gate.** Both relay endpoints are token-gated, so a
   URL carrying `token=` grants access to the live session. Treat it as a
   credential.
+- **Unreleased header transport:** existing fragment links still parse in all
+  five clients, but network credentials use Bearer headers. An older query-only
+  relay refuses them; no automatic query fallback is implemented. Endpoint
+  debug output now includes a secret `headers` object: never log it.
 - **`--insecure` / `MCP_INSECURE`** skips TLS verification. Local development
   with self-signed certificates only.
 - **A relay mounted somewhere other than `agent-relay`** needs `--relay` /

@@ -71,13 +71,15 @@ function hint(status: number): string {
 
 /** fetch() reports most failures as a bare "fetch failed", with the reason in `cause`. */
 function reasonOf(e: unknown): string {
-  const cause = (e as { cause?: { code?: string; message?: string } })?.cause;
-  return cause?.code || cause?.message || (e instanceof Error ? e.message : String(e));
+  const refusal = e instanceof Error && /^(the relay refused the event stream) \(HTTP ([0-9]{3})\)/.exec(e.message);
+  if (refusal) return `${refusal[1]} (HTTP ${refusal[2]}) ${hint(Number(refusal[2]))}`.trim();
+  const cause = (e as { cause?: { code?: string } })?.cause;
+  return typeof cause?.code === "string" && /^E[A-Z0-9_]{1,40}$/.test(cause.code) ? cause.code : "network request failed";
 }
 
 const UNKNOWN = "Whether it was accepted is unknown, so it was not sent again.";
 
-function endpoints(rawUrl: string): { session: string; inbox: string; events: string; poll: string } {
+function endpoints(rawUrl: string): { session: string; inbox: string; events: string; poll: string; headers: { authorization: string } } {
   const u = new URL(rawUrl);
   // The fragment first: `buildShareUrl` puts the session and token there because
   // a fragment is never sent to a server. Each value falls back to the query.
@@ -99,20 +101,19 @@ function endpoints(rawUrl: string): { session: string; inbox: string; events: st
   }
   if (!token) die("no token in URL and MCP_TOKEN unset");
 
-  // Re-ENCODE: searchParams.get decoded it, so emitting it raw turns a token
-  // containing "+" into a space server-side and "/" into a path separator. The
-  // library does this with encodeURIComponent; the shared fixture table is what
-  // caught the three clients that did not.
-  const tok = encodeURIComponent(token);
+  // URL parsing decoded the value. Carry those bytes in the Bearer header,
+  // separately from the endpoints; never re-encode a credential into a URL.
+  if (!/^[A-Za-z0-9._~+\/-]+=*$/.test(token)) die("invalid relay token for a Bearer header");
   if (!session) die("could not determine session from URL");
   return {
     session,
-    inbox: `${base}/${session}/inbox?token=${tok}`,
-    events: `${base}/${session}/events?token=${tok}&direction=outbound`,
+    inbox: `${base}/${session}/inbox`,
+    events: `${base}/${session}/events?direction=outbound`,
     // The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a
     // client that only knows about `events` silently receives nothing from
     // behind it.
-    poll: `${base}/${session}/poll?token=${tok}&direction=outbound`,
+    poll: `${base}/${session}/poll?direction=outbound`,
+    headers: { authorization: `Bearer ${token}` },
   };
 }
 
@@ -130,7 +131,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { inbox, events } = endpoints(url);
+  const { inbox, events, headers } = endpoints(url);
 
   const limits = {
     attempts: setting("MCP_SEND_ATTEMPTS", 5, 1),
@@ -150,7 +151,7 @@ async function main(): Promise<void> {
   // Background SSE reader.
   const ac = new AbortController();
   const readSSE = async (): Promise<void> => {
-    const res = await fetch(events, { signal: ac.signal, headers: { accept: "text/event-stream" } });
+    const res = await fetch(events, { signal: ac.signal, redirect: "manual", headers: { ...headers, accept: "text/event-stream" } });
     if (!res.ok) {
       const why = hint(res.status);
       throw new Error(`the relay refused the event stream (HTTP ${res.status})${why ? `: ${why}` : ""}`);
@@ -230,7 +231,7 @@ async function main(): Promise<void> {
       try {
         res = await fetch(inbox, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { ...headers, "content-type": "application/json" },
           body: JSON.stringify(frame),
           redirect: "manual", // following one would send the frame a second time
           signal: AbortSignal.timeout(limits.sendTimeoutMs),
@@ -310,7 +311,7 @@ async function main(): Promise<void> {
     await post(frame);
     result = frame.id != null ? await awaitId(frame.id) : null;
   } else {
-    die(`unknown command: ${cmd} (use tools|call|send|watch)`);
+    die("unknown command (use tools|call|send|watch)");
   }
 
   console.log(result != null ? JSON.stringify(result, null, 2) : "(no response)");
@@ -318,4 +319,4 @@ async function main(): Promise<void> {
   process.exit(0);
 }
 
-main().catch((e) => die(e instanceof Error ? e.message : String(e)));
+main().catch((e) => die(reasonOf(e)));

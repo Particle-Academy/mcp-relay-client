@@ -92,6 +92,10 @@ for (const client of CLIENTS) {
         failures++;
       }
     }
+    if (JSON.stringify(actual.headers) !== JSON.stringify(c.expect.headers)) {
+      console.error(`FAIL ${client.name} — ${c.name}: authorization metadata differs`);
+      failures++;
+    }
   }
   console.log(`ok   ${client.name} — ${fixtures.cases.length} cases`);
 }

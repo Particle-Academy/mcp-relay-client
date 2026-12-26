@@ -127,21 +127,21 @@ def endpoints(url):
         die("no token in URL and MCP_TOKEN unset")
     if not session:
         die("could not determine session from URL")
-    # Re-ENCODE: parse_qs decoded it, so emitting it raw turns a token
-    # containing "+" into a space server-side and "/" into a path separator.
-    tok = urllib.parse.quote(token, safe="")
-    inbox = "%s/%s/inbox?token=%s" % (base, session, tok)
-    events = "%s/%s/events?token=%s&direction=outbound" % (base, session, tok)
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        die("invalid relay token for a Bearer header")
+    inbox = "%s/%s/inbox" % (base, session)
+    events = "%s/%s/events?direction=outbound" % (base, session)
     # The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a client
     # that only knows about `events` silently receives nothing from behind it.
-    poll = "%s/%s/poll?token=%s&direction=outbound" % (base, session, tok)
-    return session, inbox, events, poll
+    poll = "%s/%s/poll?direction=outbound" % (base, session)
+    return session, inbox, events, poll, {"authorization": "Bearer " + token}
 
 
 class Relay:
-    def __init__(self, inbox, events):
+    def __init__(self, inbox, events, headers):
         self.inbox = inbox
         self.events = events
+        self.headers = headers
         self.lock = threading.Lock()
         self.responses = {}
         self.watch = False
@@ -156,8 +156,8 @@ class Relay:
             _NoRedirect, urllib.request.HTTPSHandler(context=SSL_CTX))
 
     def _read_sse(self):
-        req = urllib.request.Request(self.events, headers={"accept": "text/event-stream"})
-        with urllib.request.urlopen(req, context=SSL_CTX) as resp:
+        req = urllib.request.Request(self.events, headers=dict(self.headers, accept="text/event-stream"))
+        with self.sender.open(req) as resp:
             self.opened.set()
             for raw in resp:
                 line = raw.decode("utf-8", "ignore").rstrip("\r\n")
@@ -182,8 +182,8 @@ class Relay:
             self.open_error = "the relay refused the event stream (HTTP %d)%s" % (err.code, ": " + why if why else "")
         except (OSError, http.client.HTTPException) as err:
             if self.opened.is_set():
-                sys.stderr.write("warning: the event stream broke (%s)\n" % err)
-            self.open_error = "could not open the event stream (%s)" % err
+                sys.stderr.write("warning: the event stream broke\n")
+            self.open_error = "could not open the event stream"
         self.opened.set()
 
     def start(self):
@@ -221,7 +221,7 @@ class Relay:
         while True:
             req = urllib.request.Request(
                 self.inbox, data=data, method="POST",
-                headers={"content-type": "application/json"},
+                headers=dict(self.headers, **{"content-type": "application/json"}),
             )
             body = b""
             try:
@@ -241,7 +241,7 @@ class Relay:
                                "no answer to %s within %d ms. %s" % (method, self.send_timeout_ms, UNKNOWN))
                 self._fail(frame, "network", attempt, "unknown",
                            "the connection failed while sending %s. %s" % (method, UNKNOWN),
-                           detail=str(getattr(err, "reason", None) or err))
+                           detail="network request failed")
 
             if status != 503 or not is_busy(body):
                 if 400 <= status < 500 and status != 408:
@@ -282,8 +282,8 @@ def print_endpoints(url):
     against conformance/endpoints.json in CI like every other implementation of
     this contract. Without it the Python client is never imported by any test
     and drifts freely, which is what happened."""
-    session, inbox, events, poll = endpoints(url)
-    print(json.dumps({"session": session, "inbox": inbox, "events": events, "poll": poll}))
+    session, inbox, events, poll, headers = endpoints(url)
+    print(json.dumps({"session": session, "inbox": inbox, "events": events, "poll": poll, "headers": headers}))
 
 
 def main():
@@ -295,8 +295,8 @@ def main():
         sys.stderr.write(__doc__)
         sys.exit(2)
     url, cmd, rest = args[0], args[1], args[2:]
-    _session, inbox, events, _poll = endpoints(url)
-    relay = Relay(inbox, events)
+    _session, inbox, events, _poll, headers = endpoints(url)
+    relay = Relay(inbox, events, headers)
 
     if cmd == "watch":
         relay.watch = True
@@ -330,7 +330,7 @@ def main():
         relay.post(frame)
         result = relay.await_id(frame["id"]) if "id" in frame else None
     else:
-        die("unknown command: %s (use tools|call|send|watch)" % cmd)
+        die("unknown command (use tools|call|send|watch)")
 
     print(json.dumps(result, indent=2) if result is not None else "(no response)")
 
@@ -340,3 +340,7 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
+    except urllib.error.HTTPError as error:
+        die("relay refused the request (HTTP %d)" % error.code)
+    except (OSError, ValueError, http.client.HTTPException):
+        die("relay request or arguments refused")
