@@ -16,7 +16,8 @@
 #   ./connect.sh <url> watch                 # stream every frame from the host
 #
 # <url> is whatever connection URL you were handed. The token (the "inline key")
-# may be in the URL (?token=… or ?key=…) or supplied via MCP_TOKEN. Forms:
+# may be in the URL (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN. Forms:
+#   https://host/agent-playground#session=ABC&token=XYZ
 #   https://host/agent-playground?session=ABC&token=XYZ
 #   https://host/agent-relay/ABC?token=XYZ
 #   https://host/agent-relay/ABC/inbox?token=XYZ
@@ -42,17 +43,30 @@ shift 2
 
 RELAY_PATH="${MCP_RELAY_PATH:-agent-relay}"
 ORIGIN=$(printf '%s' "$URL" | sed -E 's#^(https?://[^/]+).*#\1#')
-PATHQ=$(printf '%s' "$URL" | sed -E 's#^https?://[^/]+##')
+PATHQ=$(printf '%s' "${URL%%#*}" | sed -E 's#^https?://[^/]+##')
 
-# token: MCP_TOKEN, then ?token=, then ?key=
+# The fragment first: share links put the session and token there because a
+# fragment is never sent to a server. Each value falls back to the query.
+QUERY=""; case "$PATHQ" in *"?"*) QUERY="${PATHQ#*[?]}";; esac
+FRAG=""; case "$URL" in *"#"*) FRAG="${URL#*#}";; esac
+param() { # param <name> <query-or-fragment>
+  local pair; local IFS="&"; set -f
+  for pair in $2; do case "$pair" in "$1="?*) printf '%s' "${pair#*=}"; break;; esac; done
+  set +f
+}
+
+# token: MCP_TOKEN, then token= or key= in the fragment, then in the query
 TOKEN="${MCP_TOKEN:-}"
-[ -z "$TOKEN" ] && [[ "$URL" =~ [?\&]token=([^\&]+) ]] && TOKEN="${BASH_REMATCH[1]}"
-[ -z "$TOKEN" ] && [[ "$URL" =~ [?\&]key=([^\&]+) ]] && TOKEN="${BASH_REMATCH[1]}"
+for from in "$FRAG" "$QUERY"; do
+  [ -z "$TOKEN" ] && TOKEN="$(param token "$from")"
+  [ -z "$TOKEN" ] && TOKEN="$(param key "$from")"
+done
 [ -z "$TOKEN" ] && { echo "error: no token in URL and MCP_TOKEN unset" >&2; exit 2; }
 
 # session + base relay URL
-if [[ "$URL" =~ [?\&]session=([^\&]+) ]]; then
-  SESSION="${BASH_REMATCH[1]}"
+SESSION="$(param session "$FRAG")"
+[ -z "$SESSION" ] && SESSION="$(param session "$QUERY")"
+if [ -n "$SESSION" ]; then
   BASE="$ORIGIN/$RELAY_PATH"
 else
   P="${PATHQ%%\?*}"; P="${P#/}"; P="${P%/}"

@@ -12,6 +12,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+The `connect.*` files are downloads, not part of the npm package: to get this
+fix there, download the file again.
+
+### Fixed
+
+- **All five clients read the session and token from the link's `#fragment`.**
+  `ShareControls` in `@particle-academy/agent-integrations` puts them there,
+  because a fragment is never sent to a server, so a copied share link failed
+  with "no token in URL". A value in the fragment wins over the same value in the
+  query, and `MCP_TOKEN` / `--token` still wins over both. Links with `?session=`
+  and `?token=` work as before. Consumers do nothing.
+- `connect.go` no longer repeats the whole link, with its token, when the link
+  cannot be parsed.
+
 ## [0.5.0] - 2026-12-24
 
 The `connect.*` files are downloads, not part of the npm package: to get these

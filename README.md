@@ -71,11 +71,16 @@ be embedded in the URL or supplied out-of-band via `MCP_TOKEN`. All of these
 work:
 
 ```
-https://host/agent-playground?session=ABC&token=XYZ      # playground share URL
+https://host/your-page#session=ABC&token=XYZ             # ShareControls link
+https://host/agent-playground?session=ABC&token=XYZ      # the same in the query
 https://host/whiteboard-share/ABC?token=XYZ              # relay session URL
 https://host/whiteboard-share/ABC/inbox?token=XYZ        # full inbox endpoint
 https://host/whiteboard-share/ABC                        # + MCP_TOKEN=XYZ
 ```
+
+Quote the URL in a shell: it contains `&`. A value in the fragment wins over the
+same value in the query. The fragment is the safer place for the token, because it
+is never sent to a server or written to its logs.
 
 The client derives the relay endpoints (`…/<session>/inbox` and
 `…/<session>/events`), the session id, and the token from the URL.

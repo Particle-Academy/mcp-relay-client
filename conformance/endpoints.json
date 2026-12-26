@@ -66,6 +66,106 @@
         "events": "https://x.test/agent-relay/S5/events?token=a%2Fb%2Bc&direction=outbound",
         "poll": "https://x.test/agent-relay/S5/poll?token=a%2Fb%2Bc&direction=outbound"
       }
+    },
+    {
+      "name": "a ShareControls link: session and token in the fragment",
+      "url": "https://x.test/play#session=S8&token=T8",
+      "expect": {
+        "session": "S8",
+        "inbox": "https://x.test/agent-relay/S8/inbox?token=T8",
+        "events": "https://x.test/agent-relay/S8/events?token=T8&direction=outbound",
+        "poll": "https://x.test/agent-relay/S8/poll?token=T8&direction=outbound"
+      }
+    },
+    {
+      "name": "the fragment wins over the query",
+      "url": "https://x.test/play?session=OLD&token=OLD#session=S9&token=T9",
+      "expect": {
+        "session": "S9",
+        "inbox": "https://x.test/agent-relay/S9/inbox?token=T9",
+        "events": "https://x.test/agent-relay/S9/events?token=T9&direction=outbound",
+        "poll": "https://x.test/agent-relay/S9/poll?token=T9&direction=outbound"
+      }
+    },
+    {
+      "name": "?key= alias in the fragment also wins over the query",
+      "url": "https://x.test/?session=S10&token=OLD#key=T10",
+      "expect": {
+        "session": "S10",
+        "inbox": "https://x.test/agent-relay/S10/inbox?token=T10",
+        "events": "https://x.test/agent-relay/S10/events?token=T10&direction=outbound",
+        "poll": "https://x.test/agent-relay/S10/poll?token=T10&direction=outbound"
+      }
+    },
+    {
+      "name": "a session in the query with its token in the fragment",
+      "url": "https://x.test/?session=S11#token=T11",
+      "expect": {
+        "session": "S11",
+        "inbox": "https://x.test/agent-relay/S11/inbox?token=T11",
+        "events": "https://x.test/agent-relay/S11/events?token=T11&direction=outbound",
+        "poll": "https://x.test/agent-relay/S11/poll?token=T11&direction=outbound"
+      }
+    },
+    {
+      "name": "a session in the path with its token in the fragment",
+      "url": "https://x.test/whiteboard-share/S12/inbox#token=T12",
+      "expect": {
+        "session": "S12",
+        "inbox": "https://x.test/whiteboard-share/S12/inbox?token=T12",
+        "events": "https://x.test/whiteboard-share/S12/events?token=T12&direction=outbound",
+        "poll": "https://x.test/whiteboard-share/S12/poll?token=T12&direction=outbound"
+      }
+    },
+    {
+      "name": "an unrelated fragment changes nothing",
+      "url": "https://x.test/?session=S13&token=T13#section-2",
+      "expect": {
+        "session": "S13",
+        "inbox": "https://x.test/agent-relay/S13/inbox?token=T13",
+        "events": "https://x.test/agent-relay/S13/events?token=T13&direction=outbound",
+        "poll": "https://x.test/agent-relay/S13/poll?token=T13&direction=outbound"
+      }
+    },
+    {
+      "name": "an unrelated fragment on a path URL is not part of the session",
+      "url": "https://x.test/agent-relay/S14?token=T14#section-2",
+      "expect": {
+        "session": "S14",
+        "inbox": "https://x.test/agent-relay/S14/inbox?token=T14",
+        "events": "https://x.test/agent-relay/S14/events?token=T14&direction=outbound",
+        "poll": "https://x.test/agent-relay/S14/poll?token=T14&direction=outbound"
+      }
+    },
+    {
+      "name": "an empty fragment value falls back to the query",
+      "url": "https://x.test/?session=S15&token=T15#session=&token=",
+      "expect": {
+        "session": "S15",
+        "inbox": "https://x.test/agent-relay/S15/inbox?token=T15",
+        "events": "https://x.test/agent-relay/S15/events?token=T15&direction=outbound",
+        "poll": "https://x.test/agent-relay/S15/poll?token=T15&direction=outbound"
+      }
+    },
+    {
+      "name": "a token in the fragment is URL-encoded",
+      "url": "https://x.test/#session=S16&token=a%2Fb%2Bc",
+      "expect": {
+        "session": "S16",
+        "inbox": "https://x.test/agent-relay/S16/inbox?token=a%2Fb%2Bc",
+        "events": "https://x.test/agent-relay/S16/events?token=a%2Fb%2Bc&direction=outbound",
+        "poll": "https://x.test/agent-relay/S16/poll?token=a%2Fb%2Bc&direction=outbound"
+      }
+    },
+    {
+      "name": "a question mark inside the fragment is not a query",
+      "url": "https://x.test/agent-relay/S17?token=T17#x?session=BAD&y=1",
+      "expect": {
+        "session": "S17",
+        "inbox": "https://x.test/agent-relay/S17/inbox?token=T17",
+        "events": "https://x.test/agent-relay/S17/events?token=T17&direction=outbound",
+        "poll": "https://x.test/agent-relay/S17/poll?token=T17&direction=outbound"
+      }
     }
   ],
   "errors": [
@@ -77,6 +177,11 @@
     {
       "name": "no session id is an error",
       "url": "https://x.test/?token=T7",
+      "expectErrorContains": "session"
+    },
+    {
+      "name": "a token in the fragment with no session is an error",
+      "url": "https://x.test/#token=T18",
       "expectErrorContains": "session"
     }
   ]

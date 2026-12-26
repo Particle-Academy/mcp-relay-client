@@ -4,7 +4,7 @@
 export type Endpoints = { session: string; inbox: string; events: string; poll: string };
 
 export type EndpointOptions = {
-  /** Explicit token; falls back to ?token=/?key= in the URL. */
+  /** Explicit token; falls back to token=/key= in the URL's fragment, then its query. */
   token?: string;
   /** Relay mount path. Default "agent-relay" (the agent-integrations broker). */
   relayPath?: string;
@@ -14,8 +14,11 @@ export type EndpointOptions = {
  * Resolve the relay POST (inbox) + SSE (events) endpoints from whatever
  * connection URL the user was handed. Two URL shapes are accepted:
  *
- *   1. Share URL:   https://host/anything?session=<id>&token=<tok>
+ *   1. Share URL:   https://host/anything#session=<id>&token=<tok>
+ *                   (or ?session=<id>&token=<tok>)
  *   2. Direct path: https://host/<relayPath>/<id>[/inbox|/events|/outbox]?token=<tok>
+ *
+ * A value in the fragment wins over the same value in the query.
  *
  * The agent (outbound) side reads the host's frames from `events?direction=outbound`
  * and POSTs its own frames to `inbox`.
@@ -23,12 +26,16 @@ export type EndpointOptions = {
 export function endpoints(rawUrl: string, opts: EndpointOptions = {}): Endpoints {
   const u = new URL(rawUrl);
   const relayPath = (opts.relayPath ?? "agent-relay").replace(/^\/|\/$/g, "");
-  const token = opts.token || u.searchParams.get("token") || u.searchParams.get("key") || "";
+  // The fragment first: `buildShareUrl` puts the session and token there because
+  // a fragment is never sent to a server. Each value falls back to the query.
+  const f = new URLSearchParams(u.hash.slice(1));
+  const q = u.searchParams;
+  const token = opts.token || f.get("token") || f.get("key") || q.get("token") || q.get("key") || "";
 
   let session = "";
   let base = "";
 
-  const qSession = u.searchParams.get("session");
+  const qSession = f.get("session") || q.get("session");
   if (qSession) {
     session = qSession;
     base = `${u.origin}/${relayPath}`;
@@ -44,11 +51,11 @@ export function endpoints(rawUrl: string, opts: EndpointOptions = {}): Endpoints
   if (!token) throw new Error("no token in URL and --token / MCP_TOKEN unset");
   if (!session) throw new Error("could not determine session id from URL");
 
-  const q = `token=${encodeURIComponent(token)}`;
+  const auth = `token=${encodeURIComponent(token)}`;
   return {
     session,
-    inbox: `${base}/${session}/inbox?${q}`,
-    events: `${base}/${session}/events?${q}&direction=outbound`,
-    poll: `${base}/${session}/poll?${q}&direction=outbound`,
+    inbox: `${base}/${session}/inbox?${auth}`,
+    events: `${base}/${session}/events?${auth}&direction=outbound`,
+    poll: `${base}/${session}/poll?${auth}&direction=outbound`,
   };
 }

@@ -14,7 +14,7 @@
 //   connect <url> watch                   # stream every frame from the host
 //
 // <url> is whatever connection URL you were handed; the token (the "inline
-// key") may be in it (?token=… / ?key=…) or supplied via MCP_TOKEN.
+// key") may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
 //
@@ -114,19 +114,25 @@ const unknown = "Whether it was accepted is unknown, so it was not sent again."
 func endpoints(raw string) (session, inbox, events, poll string) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		die("bad url: " + err.Error())
+		// reasonOf, not err.Error(): the latter repeats the whole URL, token included.
+		die("bad url: " + reasonOf(err))
 	}
+	// The fragment first: share links put the session and token there because a
+	// fragment is never sent to a server. Each value falls back to the query.
+	f, _ := url.ParseQuery(u.EscapedFragment())
 	q := u.Query()
-	token := os.Getenv("MCP_TOKEN")
-	if token == "" {
-		token = q.Get("token")
+	pick := func(values ...string) string {
+		for _, v := range values {
+			if v != "" {
+				return v
+			}
+		}
+		return ""
 	}
-	if token == "" {
-		token = q.Get("key")
-	}
+	token := pick(os.Getenv("MCP_TOKEN"), f.Get("token"), f.Get("key"), q.Get("token"), q.Get("key"))
 	origin := u.Scheme + "://" + u.Host
 	var base string
-	if s := q.Get("session"); s != "" {
+	if s := pick(f.Get("session"), q.Get("session")); s != "" {
 		session = s
 		base = origin + "/" + strings.Trim(relayPath(), "/")
 	} else {

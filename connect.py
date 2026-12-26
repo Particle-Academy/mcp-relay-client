@@ -15,7 +15,8 @@ Usage:
   python3 connect.py <url> watch                   # stream every frame from host
 
 <url> is whatever connection URL you were handed; the token (the "inline key")
-may be in it (?token=… or ?key=…) or supplied via MCP_TOKEN. Forms:
+may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN. Forms:
+  https://host/agent-playground#session=ABC&token=XYZ
   https://host/agent-playground?session=ABC&token=XYZ
   https://host/agent-relay/ABC?token=XYZ
   https://host/agent-relay/ABC/inbox?token=XYZ
@@ -107,11 +108,14 @@ UNKNOWN = "Whether it was accepted is unknown, so it was not sent again."
 def endpoints(url):
     """Parse a connection URL into (inbox, events) relay endpoints."""
     u = urllib.parse.urlparse(url)
+    # The fragment first: share links put the session and token there because a
+    # fragment is never sent to a server. Each value falls back to the query.
+    f = urllib.parse.parse_qs(u.fragment)
     q = urllib.parse.parse_qs(u.query)
-    token = os.environ.get("MCP_TOKEN") or (q.get("token") or q.get("key") or [""])[0]
+    token = os.environ.get("MCP_TOKEN") or (f.get("token") or f.get("key") or q.get("token") or q.get("key") or [""])[0]
+    session = (f.get("session") or q.get("session") or [""])[0]
     origin = "%s://%s" % (u.scheme, u.netloc)
-    if "session" in q:
-        session = q["session"][0]
+    if session:
         base = "%s/%s" % (origin, RELAY_PATH.strip("/"))
     else:
         segs = [s for s in u.path.split("/") if s]

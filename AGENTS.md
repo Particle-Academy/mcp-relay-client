@@ -27,7 +27,8 @@ served by `@particle-academy/agent-integrations`.
 ## API essentials
 
 - **The URL** is whatever connection URL you were handed (a share link with
-  `?session=` and `?token=`, a relay session URL, or the full inbox endpoint).
+  `#session=` and `token=` in its fragment, the same in the query, a relay
+  session URL, or the full inbox endpoint). The fragment wins over the query.
   The token may be inline or in `MCP_TOKEN`.
 - **Commands:** `<url> tools`, `<url> call <name> ['<json>']`,
   `<url> send '<jsonrpc-frame>'`, `<url> watch`, and `<url>` alone (npx only)

@@ -20,7 +20,7 @@
 //   connect.ts <url> watch                   # stream every frame from the host
 //
 // <url> is whatever connection URL you were handed; the token (the "inline
-// key") may be in it (?token=… / ?key=…) or supplied via MCP_TOKEN.
+// key") may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
 //
@@ -79,11 +79,15 @@ const UNKNOWN = "Whether it was accepted is unknown, so it was not sent again.";
 
 function endpoints(rawUrl: string): { session: string; inbox: string; events: string; poll: string } {
   const u = new URL(rawUrl);
-  const token = process.env.MCP_TOKEN || u.searchParams.get("token") || u.searchParams.get("key") || "";
+  // The fragment first: `buildShareUrl` puts the session and token there because
+  // a fragment is never sent to a server. Each value falls back to the query.
+  const f = new URLSearchParams(u.hash.slice(1));
+  const q = u.searchParams;
+  const token = process.env.MCP_TOKEN || f.get("token") || f.get("key") || q.get("token") || q.get("key") || "";
   const origin = u.origin;
   let session = "";
   let base = "";
-  const qSession = u.searchParams.get("session");
+  const qSession = f.get("session") || q.get("session");
   if (qSession) {
     session = qSession;
     base = `${origin}/${RELAY_PATH.replace(/^\/|\/$/g, "")}`;
