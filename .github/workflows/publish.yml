@@ -240,11 +240,11 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Test
-        run: npm test
-
       - name: Build
         run: npm run build
+
+      - name: Test
+        run: npm test
 
       # Trusted Publishing (OIDC) — no token. The package was bootstrapped with a
       # one-time NPM_TOKEN; configure the Trusted Publisher on npmjs.com
