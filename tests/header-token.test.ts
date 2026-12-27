@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { endpoints } from "../src/endpoints";
 import { reasonOf } from "../src/relay-sender";
@@ -57,8 +57,8 @@ afterAll(async () => {
   if (folder) rmSync(folder, { recursive: true, force: true });
 });
 
-function run(client: string, token = TOKEN): Promise<{ code: number | null; text: string }> {
-  const url = `${base}/share#session=header-session&token=${token}`;
+function run(client: string, token = TOKEN, addressBase = base, extraEnv: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; text: string }> {
+  const url = `${addressBase}/share#session=header-session&token=${token}`;
   const command = client === "cli" || client === "connect.ts" ? process.execPath
     : client === "connect.sh" ? bash : client === "connect.py" ? "python" : join(folder, "connect.exe");
   const file = client === "cli" ? ["--import", "tsx", "src/index.ts"]
@@ -66,7 +66,7 @@ function run(client: string, token = TOKEN): Promise<{ code: number | null; text
       : client === "connect.go" ? [] : [client];
   const child = spawn(command, [...file, url, "send", '{"jsonrpc":"2.0","method":"notifications/example"}'], {
     cwd: root,
-    env: { ...process.env, MCP_TOKEN: "", MCP_OPEN_TIMEOUT_MS: "2000" },
+    env: { ...process.env, MCP_TOKEN: "", MCP_OPEN_TIMEOUT_MS: "2000", ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let text = "";
@@ -80,6 +80,41 @@ function run(client: string, token = TOKEN): Promise<{ code: number | null; text
 }
 
 describe("header credentials", () => {
+  for (const client of ["connect.go", "connect.py", "connect.sh"]) {
+    it(`${client}: connection failures retain a useful cause without the address or token`, async () => {
+      const closed = createServer();
+      await new Promise<void>((done) => closed.listen(0, "127.0.0.1", done));
+      const address = `http://127.0.0.1:${(closed.address() as AddressInfo).port}`;
+      await new Promise<void>((done) => closed.close(() => done()));
+      const result = await run(client, TOKEN, address);
+      expect(result.code).not.toBe(0);
+      expect(result.text).toMatch(/refused|could not connect|curl exit 7/i);
+      expect(result.text).not.toContain(TOKEN);
+      expect(result.text).not.toContain(address);
+    }, 20_000);
+  }
+
+  it("connect.sh keeps the Bearer value out of curl's process arguments", async () => {
+    const bin = join(folder, "bin");
+    mkdirSync(bin);
+    const trace = join(folder, "curl-args").replaceAll("\\", "/");
+    const headers = join(folder, "curl-headers").replaceAll("\\", "/");
+    writeFileSync(join(bin, "curl"), readFileSync(join(root, "tests/fixtures/curl-argv.sh")), { mode: 0o755 });
+    const bashEnv = join(folder, "curl-path.sh").replaceAll("\\", "/");
+    writeFileSync(bashEnv, 'PATH="$RELAY_CURL_BIN:$PATH"\nexport PATH\n');
+    const shellBin = bin.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_drive, letter: string) => "/" + letter.toLowerCase());
+    const realCurl = execFileSync(bash, ["-c", "command -v curl"], { encoding: "utf8" }).trim();
+    const result = await run("connect.sh", TOKEN, base, {
+      PATH: bin + delimiter + process.env.PATH, REAL_CURL: realCurl,
+      BASH_ENV: bashEnv, RELAY_CURL_BIN: shellBin, RELAY_CURL_ARGS: trace, RELAY_CURL_HEADERS: headers,
+    });
+    expect(result.code, result.text).toBe(0);
+    const args = readFileSync(trace, "utf8");
+    expect(args).not.toContain(TOKEN);
+    expect(args).toMatch(/@[^\r\n]+/);
+    expect(readFileSync(headers, "utf8")).toContain(`Authorization: Bearer ${TOKEN}`);
+  }, 20_000);
+
   it("keeps fragment parsing while returning token-free addresses and separate headers", () => {
     const result = endpoints("https://example.test/share#session=header-session&token=a%2Fb%2Bc");
     for (const address of [result.inbox, result.events, result.poll]) {
@@ -111,6 +146,7 @@ describe("header credentials", () => {
       const wrong = "made-up-wrong-credential";
       const result = await run(client, wrong);
       expect(result.code).not.toBe(0);
+      expect(result.text).toContain("401");
       expect(result.text).not.toContain(wrong);
       expect(result.text).not.toContain(base);
       expect(seen).toHaveLength(1);

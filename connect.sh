@@ -24,6 +24,7 @@
 #
 # Env: MCP_TOKEN (token), MCP_RELAY_PATH (relay mount, default agent-relay),
 # MCP_INSECURE (skip TLS), MCP_WAIT_TICKS (reply wait, x 0.2s, default 75).
+# MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
 #
 # Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
 # one answer that means it was not accepted. Any other failure is reported and
@@ -129,10 +130,6 @@ OPEN_TIMEOUT_MS=$(setting MCP_OPEN_TIMEOUT_MS 10000 0) || exit 2
 
 seconds() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; } # from ms
 
-# MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
-# The rest overrides a ~/.curlrc: curl must never resend a frame on its own.
-CURL_OPTS=(-sS --retry 0 --no-location -H "Authorization: Bearer $TOKEN"); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
-
 WORK=$(mktemp -d)
 SSE_FILE="$WORK/events"
 # `${SSE_PID:-}` because an early exit (a usage error, a bad URL) fires this trap
@@ -140,13 +137,42 @@ SSE_FILE="$WORK/events"
 # "usage:" message into an unbound-variable error on the way out.
 cleanup() { [ -n "${SSE_PID:-}" ] && kill "$SSE_PID" 2>/dev/null; [ -n "${WORK:-}" ] && rm -rf "$WORK"; return 0; }
 trap cleanup EXIT
+# Keep the credential out of curl's process arguments. mktemp's directory is
+# private; the header file is private as well and is removed by the same trap.
+(umask 077; printf 'Authorization: Bearer %s\n' "$TOKEN" > "$WORK/authorization")
+# MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
+# The rest overrides a ~/.curlrc: curl must never resend a frame on its own.
+CURL_OPTS=(-sS --retry 0 --no-location); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
+ENC_TOKEN="${TOKEN//+/%2B}"; ENC_TOKEN="${ENC_TOKEN//\//%2F}"; ENC_TOKEN="${ENC_TOKEN//=/%3D}"
+prepare_request() {
+  REQUEST_URL="$1"; REQUEST_HEADER=1; CURL_REQUEST_OPTS=("${CURL_OPTS[@]}")
+  if [ -f "$WORK/legacy-query" ] && [ ! -f "$WORK/header-only" ]; then
+    REQUEST_HEADER=0
+    case "$REQUEST_URL" in *\?*) REQUEST_URL+="&token=$ENC_TOKEN";; *) REQUEST_URL+="?token=$ENC_TOKEN";; esac
+  else
+    CURL_REQUEST_OPTS+=(-H "@$WORK/authorization")
+  fi
+}
+enable_legacy() { # A refusal's header file; called only for HTTP 401.
+  if grep -aiE '^www-authenticate:([[:space:]]*Bearer([[:space:],]|$)|.*,[[:space:]]*Bearer([[:space:],]|$))' "$1" >/dev/null; then
+    : > "$WORK/header-only"; return 1
+  fi
+  [ "${MCP_ALLOW_QUERY_FALLBACK:-}" = 1 ] && [ ! -f "$WORK/header-only" ] && [ ! -f "$WORK/legacy-query" ] || return 1
+  : > "$WORK/legacy-query"
+  echo "warning: the session token is now sent in the request address, where servers and proxies may log it." >&2
+}
 # -i puts the response headers in the file too, which is how wait_open knows the
 # relay has answered before the first event arrives.
-curl -q "${CURL_OPTS[@]}" --suppress-connect-headers -iN "$EVENTS" > "$SSE_FILE" 2>"$WORK/events.err" & SSE_PID=$!
+start_events() {
+  prepare_request "$EVENTS"
+  curl -q "${CURL_REQUEST_OPTS[@]}" --suppress-connect-headers -iN "$REQUEST_URL" > "$SSE_FILE" 2>"$WORK/events.err" & SSE_PID=$!
+}
+start_events
 
 hint() { # $1=HTTP status — what it usually means
   case "$1" in
-    401|403) echo "the relay rejected the token; the session link may have expired" ;;
+    401) echo "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance" ;;
+    403) echo "the relay rejected the token; the session link may have expired" ;;
     404) echo "no such session; check the session id in the link" ;;
   esac
 }
@@ -154,17 +180,24 @@ hint() { # $1=HTTP status — what it usually means
 # Send nothing until the receive stream is open: a relay that does not hold
 # frames for a late subscriber would drop the reply.
 wait_open() {
-  local waited=1000 status why
+  local waited=1000 status why stream_rc=0
   sleep 1 # let the subscription register (also pings the host: peer_joined)
   until grep -aqE '^HTTP/[0-9.]+ 2' "$SSE_FILE"; do
     status=$(sed -nE 's#^HTTP/[0-9.]+ ([345][0-9][0-9]).*#\1#p' "$SSE_FILE" | tail -1)
     if [ -n "$status" ]; then
+      if [ "$status" = 401 ] && enable_legacy "$SSE_FILE"; then
+        kill "$SSE_PID" 2>/dev/null || true
+        wait "$SSE_PID" 2>/dev/null || true
+        start_events
+        continue
+      fi
       why=$(hint "$status")
       echo "error: the relay refused the event stream (HTTP $status)${why:+: $why}. Nothing was sent." >&2
       return 1
     fi
     if ! kill -0 "$SSE_PID" 2>/dev/null; then
-      echo "error: could not open the event stream. Nothing was sent." >&2
+      wait "$SSE_PID" || stream_rc=$?
+      echo "error: could not open the event stream (curl exit $stream_rc). Nothing was sent." >&2
       return 1
     fi
     if [ "$waited" -ge "$OPEN_TIMEOUT_MS" ]; then
@@ -173,6 +206,7 @@ wait_open() {
     fi
     sleep 0.2; waited=$((waited + 200))
   done
+  [ "$REQUEST_HEADER" = 0 ] || : > "$WORK/header-only"
 }
 
 # The wait the last answer asked for, in ms; 0 when it gave none we can read.
@@ -212,25 +246,38 @@ fail() { # $1=reason $2=HTTP status $3=attempts $4=outcome $5=method $6=id $7=me
 # The relay accepts a POST and answers on the SSE stream, so a 2xx here means
 # "queued", NOT "handled".
 post() { # $1=frame $2=its id as JSON, empty for a notification
-  local frame="$1" id="${2:-}" method="the frame" attempt=1 rc code wait asked i detail=""
+  local frame="$1" id="${2:-}" method="the frame" attempt=1 rc code wait asked i detail="" result elapsed whole fraction spent
+  local auth_left_ms="$SEND_TIMEOUT_MS"
   local unknown="Whether it was accepted is unknown, so it was not sent again."
   [[ "$frame" =~ \"method\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_./$-]+)\" ]] && method="${BASH_REMATCH[1]}"
   while :; do
     : > "$WORK/head"; : > "$WORK/body"; rc=0
-    code=$(curl -q "${CURL_OPTS[@]}" --max-time "$(seconds "$SEND_TIMEOUT_MS")" \
-      -D "$WORK/head" -o "$WORK/body" -w '%{http_code}' \
-      -X POST "$INBOX" -H 'content-type: application/json' -d "$frame" 2>"$WORK/err") || rc=$?
+    prepare_request "$INBOX"
+    result=$(curl -q "${CURL_REQUEST_OPTS[@]}" --max-time "$(seconds "$auth_left_ms")" \
+      -D "$WORK/head" -o "$WORK/body" -w '%{http_code} %{time_total}' \
+      -X POST "$REQUEST_URL" -H 'content-type: application/json' -d "$frame" 2>"$WORK/err") || rc=$?
+    read -r code elapsed <<< "$result"
     case "$code" in
-      2*) return 0 ;;
+      2*) [ "$REQUEST_HEADER" = 0 ] || : > "$WORK/header-only"; return 0 ;;
       [345]*) ;;
       *)
         if [ "$rc" -eq 28 ]; then
           fail timeout "" "$attempt" unknown "$method" "$id" "no answer to $method within $SEND_TIMEOUT_MS ms. $unknown"
         else
-          fail network "" "$attempt" unknown "$method" "$id" "the connection failed while sending $method. $unknown" "network request failed"
+          fail network "" "$attempt" unknown "$method" "$id" "the connection failed while sending $method. $unknown" "curl exit $rc"
         fi
         return 1 ;;
     esac
+    if [ "$code" = 401 ] && enable_legacy "$WORK/head"; then
+      whole="${elapsed%%.*}"; fraction="${elapsed#*.}000"; fraction="${fraction:0:3}"
+      spent=$((10#${whole:-0} * 1000 + 10#$fraction + 1))
+      auth_left_ms=$((auth_left_ms - spent))
+      if [ "$auth_left_ms" -le 0 ]; then
+        fail timeout "" "$attempt" unknown "$method" "$id" "no answer to $method within $SEND_TIMEOUT_MS ms. $unknown"
+        return 1
+      fi
+      continue
+    fi
     if [ "$code" != 503 ] || ! is_busy; then
       case "$code" in
         408) ;;
@@ -239,6 +286,7 @@ post() { # $1=frame $2=its id as JSON, empty for a notification
       fail rejected "$code" "$attempt" unknown "$method" "$id" "the relay answered $method with HTTP $code. $unknown"
       return 1
     fi
+    auth_left_ms="$SEND_TIMEOUT_MS"
 
     if [ "$attempt" -lt "$SEND_ATTEMPTS" ]; then
       asked=$(retry_after_ms)

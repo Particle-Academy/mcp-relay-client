@@ -23,6 +23,7 @@
 // key") may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+// MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
 //
 // Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
 // one answer that means it was not accepted. Any other failure is reported and
@@ -64,7 +65,8 @@ function retryAfterMs(value: string | null): number {
 }
 
 function hint(status: number): string {
-  if (status === 401 || status === 403) return "the relay rejected the token; the session link may have expired";
+  if (status === 401) return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance";
+  if (status === 403) return "the relay rejected the token; the session link may have expired";
   if (status === 404) return "no such session; check the session id in the link";
   return "";
 }
@@ -78,6 +80,41 @@ function reasonOf(e: unknown): string {
 }
 
 const UNKNOWN = "Whether it was accepted is unknown, so it was not sent again.";
+
+/** One run's authentication memory, shared by the receive and send requests. */
+function relayAuthFetch(authorization: string): typeof fetch {
+  const headerOrigins = new Set<string>();
+  const legacyOrigins = new Set<string>();
+  const token = authorization.slice("Bearer ".length);
+  let warned = false;
+  return async (input, init) => {
+    const address = new URL(String(input));
+    const origin = address.origin;
+    const header = !legacyOrigins.has(origin) || headerOrigins.has(origin);
+    const request = async (useHeader: boolean): Promise<Response> => {
+      const target = new URL(address);
+      const headers = new Headers(init?.headers);
+      if (useHeader) headers.set("authorization", authorization);
+      else { headers.delete("authorization"); target.searchParams.set("token", token); }
+      return fetch(target, { ...init, headers, redirect: "manual" });
+    };
+    const response = await request(header);
+    if (header && response.ok) headerOrigins.add(origin);
+    if (response.status === 401 && /(?:^|,)\s*Bearer(?:\s|,|$)/i.test(response.headers.get("www-authenticate") ?? "")) {
+      headerOrigins.add(origin);
+      return response;
+    }
+    if (!header || response.status !== 401 || process.env.MCP_ALLOW_QUERY_FALLBACK !== "1" || headerOrigins.has(origin) || init?.signal?.aborted) return response;
+    await response.body?.cancel().catch(() => {});
+    if (init?.signal?.aborted || headerOrigins.has(origin)) return response;
+    legacyOrigins.add(origin);
+    if (!warned) {
+      warned = true;
+      process.stderr.write("warning: the session token is now sent in the request address, where servers and proxies may log it.\n");
+    }
+    return request(false);
+  };
+}
 
 function endpoints(rawUrl: string): { session: string; inbox: string; events: string; poll: string; headers: { authorization: string } } {
   const u = new URL(rawUrl);
@@ -132,6 +169,7 @@ async function main(): Promise<void> {
   }
 
   const { inbox, events, headers } = endpoints(url);
+  const request = relayAuthFetch(headers.authorization);
 
   const limits = {
     attempts: setting("MCP_SEND_ATTEMPTS", 5, 1),
@@ -151,7 +189,7 @@ async function main(): Promise<void> {
   // Background SSE reader.
   const ac = new AbortController();
   const readSSE = async (): Promise<void> => {
-    const res = await fetch(events, { signal: ac.signal, redirect: "manual", headers: { ...headers, accept: "text/event-stream" } });
+    const res = await request(events, { signal: ac.signal, redirect: "manual", headers: { ...headers, accept: "text/event-stream" } });
     if (!res.ok) {
       const why = hint(res.status);
       throw new Error(`the relay refused the event stream (HTTP ${res.status})${why ? `: ${why}` : ""}`);
@@ -229,7 +267,7 @@ async function main(): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       let res: Response;
       try {
-        res = await fetch(inbox, {
+        res = await request(inbox, {
           method: "POST",
           headers: { ...headers, "content-type": "application/json" },
           body: JSON.stringify(frame),

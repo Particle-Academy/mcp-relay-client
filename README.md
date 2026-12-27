@@ -22,10 +22,23 @@ live browser surface**.
 
 Unreleased header transport: all five clients still read existing fragment
 links (preferred) and query links, but send the credential in a Bearer header,
-not in the inbox/events/poll addresses. They require a header-capable relay;
-there is no automatic query fallback to an older relay. A wrong credential is
-refused without a second credential-bearing attempt. The relay must permit
-Authorization through its CORS policy for browser callers.
+not in the inbox/events/poll addresses. **Update the relay first.** For a legacy
+query-only relay, explicitly set `MCP_ALLOW_QUERY_FALLBACK=1`; it defaults off in
+all five clients. Only HTTP 401 without a Bearer challenge permits that retry.
+A Bearer challenge or a previous header acceptance at the origin prevents
+downgrade, including receive reconnects. This memory lasts for the run.
+
+When legacy compatibility is used, one warning says the token is now in request
+addresses, where servers and proxies may log it. Header-mode shell requests read
+the Bearer field from a private temporary file, keeping it out of curl's process
+arguments; the file is removed at exit. Legacy query mode also exposes the token
+in curl's address argument, so prefer an updated relay. Diagnostics retain useful
+connection causes and HTTP status without printing the token or full address.
+
+The relay must permit Authorization through its CORS policy for browser callers.
+An older relay on another origin may fail the preflight, where the browser never
+receives the 401; query fallback cannot help there. Network failures and redirects
+do not enable legacy compatibility.
 
 The endpoint resolver and `--print-endpoints` include a separate `headers`
 object. That explicit conformance/debug output contains the credential: treat
@@ -128,6 +141,7 @@ bash connect.sh "$URL" call whiteboard_add_sticky '{"x":300,"y":200,"text":"hell
 | `MCP_TOKEN` | `--token <tok>` | — | Token, if not inline in the URL. |
 | `MCP_RELAY_PATH` | `--relay <path>` | `agent-relay` | Relay mount path (apps that mount it elsewhere; `whiteboard-share` is a back-compat alias). |
 | `MCP_INSECURE` | `--insecure` | unset | Skip TLS verification (self-signed certs / local dev only). |
+| `MCP_ALLOW_QUERY_FALLBACK` | env only | `0` | Set exactly `1` for legacy query-only relays. Never overrides a Bearer challenge or prior header acceptance. Warns once before putting the token in request addresses. |
 
 Limits, all whole numbers. The single-file clients read the variables; the npx
 CLI takes the flags too.

@@ -11,6 +11,7 @@
 // or use the one-shot verbs (tools | call | send | watch) from a shell.
 
 import process from "node:process";
+import { relayAuthFetch } from "./relay-auth.js";
 import { createInterface } from "node:readline";
 import { endpoints, type Endpoints } from "./endpoints.js";
 import {
@@ -67,6 +68,7 @@ As an MCP server (mount a live browser session in any MCP client):
 Options / env
   --token <tok>     MCP_TOKEN      session token (if not in the URL)
   --relay <path>    MCP_RELAY_PATH relay mount path (default agent-relay)
+  MCP_ALLOW_QUERY_FALLBACK=1      opt into an old relay; defaults off, warns once
   --insecure        MCP_INSECURE   skip TLS verification (self-signed, local dev)
   --help -h         --version -v
 
@@ -93,9 +95,9 @@ const print = (text: string): Promise<void> => new Promise((done) => process.std
 
 type PollPayload = { subscriber?: string; frames?: Array<Frame | string> };
 
-async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal, headers: Record<string, string>): Promise<PollPayload> {
+async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal, headers: Record<string, string>, request: typeof fetch): Promise<PollPayload> {
   const suffix = `${url}&wait=${wait}${subscriber ? `&subscriber=${encodeURIComponent(subscriber)}` : ""}`;
-  const res = await fetch(suffix, { signal, redirect: "manual", headers: { ...headers, accept: "application/json", "cache-control": "no-cache" } });
+  const res = await request(suffix, { signal, redirect: "manual", headers: { ...headers, accept: "application/json", "cache-control": "no-cache" } });
   if (!res.ok) {
     const why = hint(res.status);
     throw new Error(`refused the receive leg (HTTP ${res.status})${why ? `: ${why}` : ""}`);
@@ -104,8 +106,8 @@ async function pollOnce(url: string, subscriber: string, wait: number, signal: A
 }
 
 /** The receive leg is open once the relay has given us a subscriber. */
-function openPoll(url: string, limits: Limits, signal: AbortSignal, headers: Record<string, string>): Promise<PollPayload> {
-  return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]), headers);
+function openPoll(url: string, limits: Limits, signal: AbortSignal, headers: Record<string, string>, request: typeof fetch): Promise<PollPayload> {
+  return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]), headers, request);
 }
 
 /** The JSON-RPC frames of a poll. Anything else is dropped: stdout carries JSON-RPC only. */
@@ -129,10 +131,11 @@ async function readPoll(
   onFrame: (frame: Frame) => void,
   signal: AbortSignal,
   headers: Record<string, string>,
+  request: typeof fetch,
 ): Promise<void> {
   let current = subscriber;
   while (!signal.aborted) {
-    const payload = await pollOnce(url, current, 20_000, signal, headers);
+    const payload = await pollOnce(url, current, 20_000, signal, headers, request);
     current = payload.subscriber ?? current;
     framesOf(payload).forEach(onFrame);
   }
@@ -148,7 +151,7 @@ async function readPoll(
  * not get through is answered with a JSON-RPC error, so the client never waits
  * for a reply that cannot come; a notification is reported on stderr only.
  */
-async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
+async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch): Promise<void> {
   const ac = new AbortController();
   let closing = false;
   const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
@@ -182,15 +185,21 @@ async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
     let attempt = 0;
     while (!closing) {
       try {
-        const first = await openPoll(ep.poll, limits, ac.signal, ep.headers);
+        const first = await openPoll(ep.poll, limits, ac.signal, ep.headers, request);
         framesOf(first).forEach(receive);
         attempt = 0;
         isOpen = true;
         opened();
-        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal, ep.headers);
+        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal, ep.headers, request);
       } catch (e) {
         if (closing) return;
         openError = `relay ${reasonOf(e)}`;
+        if (e instanceof Error && /\(HTTP (401|403|410)\)/.test(e.message)) {
+          isOpen = false;
+          opened();
+          log(openError);
+          return;
+        }
         log(`${openError} — reconnecting`);
       }
       if (closing) return;
@@ -225,7 +234,7 @@ async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
       }
       sending = new Set(requestsOf(frame).map((r) => key(r.id)));
       for (const id of sending) gaveUp.delete(id); // the client is using this id again
-      const failure = await sendFrame(ep.inbox, frame, limits, log, undefined, ep.headers);
+      const failure = await sendFrame(ep.inbox, frame, limits, log, undefined, ep.headers, request);
       if (failure) giveUp(frame, failure);
       sending = new Set();
     }
@@ -279,11 +288,11 @@ async function bridge(ep: Endpoints, limits: Limits): Promise<void> {
 }
 
 /** One-shot request/response over the relay (tools | call | send). */
-async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[]): Promise<void> {
+async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[], httpRequest: typeof fetch): Promise<void> {
   const ac = new AbortController();
   const pending = new Map<number | string, (f: Frame) => void>();
 
-  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
+  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers, httpRequest).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
   readPoll(
     ep.poll,
     opened.subscriber ?? "",
@@ -314,11 +323,12 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
     },
     ac.signal,
     ep.headers,
-  ).catch(() => {});
+    httpRequest,
+  ).catch((error) => { if (!ac.signal.aborted) log(reasonOf(error)); });
 
   // Send one frame, or report why not and exit.
   const post = async (frame: Frame, settled: () => boolean = () => false): Promise<void> => {
-    const failure = await sendFrame(ep.inbox, frame, limits, log, settled, ep.headers);
+    const failure = await sendFrame(ep.inbox, frame, limits, log, settled, ep.headers, httpRequest);
     if (!failure || settled()) return;
     const [failed] = requestsOf(frame);
     if (failed) await print(JSON.stringify(errorFor(failed, failure), null, 2) + "\n");
@@ -393,20 +403,21 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
 }
 
 /** Stream every frame the host emits (debugging / observing). */
-async function watch(ep: Endpoints, limits: Limits): Promise<void> {
+async function watch(ep: Endpoints, limits: Limits, request: typeof fetch): Promise<void> {
   const ac = new AbortController();
   process.stderr.write(`mcp-relay-client: watching session ${ep.session} (Ctrl-C to stop)\n`);
   process.on("SIGINT", () => {
     ac.abort();
     process.exit(0);
   });
-  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers);
+  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers, request);
   await readPoll(
     ep.poll,
     opened.subscriber ?? "",
     (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
     ac.signal,
     ep.headers,
+    request,
   );
 }
 
@@ -447,10 +458,11 @@ async function main(): Promise<void> {
 
   const limits = readLimits(settings);
   const ep = endpoints(url, { token, relayPath });
+  const request = relayAuthFetch(ep.headers.authorization, process.env.MCP_ALLOW_QUERY_FALLBACK === "1", log);
 
-  if (!cmd) return bridge(ep, limits); // default: stdio MCP server bridge
-  if (cmd === "watch") return watch(ep, limits);
-  return command(ep, limits, cmd, rest);
+  if (!cmd) return bridge(ep, limits, request); // default: stdio MCP server bridge
+  if (cmd === "watch") return watch(ep, limits, request);
+  return command(ep, limits, cmd, rest, request);
 }
 
 main().catch((e) => die(e instanceof RelayClientError ? e.message : reasonOf(e)));

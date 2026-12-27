@@ -68,7 +68,8 @@ export const methodOf = (frame: Frame | Frame[]): string =>
 
 /** What a status usually means, for a person. */
 export function hint(status: number): string {
-  if (status === 401 || status === 403) return "the relay rejected the token; the session link may have expired";
+  if (status === 401) return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance";
+  if (status === 403) return "the relay rejected the token; the session link may have expired";
   if (status === 404) return "no such session; check the session id in the link";
   return "";
 }
@@ -106,12 +107,13 @@ export async function sendFrame(
   /** Checked after each wait: true means the frame is no longer wanted. */
   cancelled: () => boolean = () => false,
   headers: Record<string, string> = {},
+  request: typeof fetch = fetch,
 ): Promise<Failure | null> {
   const method = methodOf(frame);
   for (let attempts = 1; ; attempts++) {
     let res: Response;
     try {
-      res = await fetch(inbox, {
+      res = await request(inbox, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify(frame),

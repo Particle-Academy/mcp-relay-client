@@ -22,6 +22,7 @@ may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN. For
   https://host/agent-relay/ABC/inbox?token=XYZ
 
 Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
 
 Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
 one answer that means it was not accepted. Any other failure is reported and
@@ -54,6 +55,13 @@ SSL_CTX = ssl._create_unverified_context() if INSECURE else None
 def die(msg):
     sys.stderr.write("error: " + msg + "\n")
     sys.exit(1)
+
+
+def reason_of(error, token):
+    """Keep the transport cause, without urllib's enclosing request address."""
+    detail = re.sub(r"https?://[^\s<>\"']+", "[request address]",
+                    str(getattr(error, "reason", error)), flags=re.IGNORECASE)
+    return detail.replace(token, "[credential]") if token else detail
 
 
 def setting(name, default, smallest):
@@ -95,7 +103,9 @@ def is_timeout(err):
 
 
 def hint(status):
-    if status in (401, 403):
+    if status == 401:
+        return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance"
+    if status == 403:
         return "the relay rejected the token; the session link may have expired"
     if status == 404:
         return "no such session; check the session id in the link"
@@ -142,6 +152,11 @@ class Relay:
         self.inbox = inbox
         self.events = events
         self.headers = headers
+        self.auth_lock = threading.Lock()
+        self.header_only = False
+        self.legacy_query = False
+        self.legacy_warned = False
+        self.allow_query_fallback = os.environ.get("MCP_ALLOW_QUERY_FALLBACK") == "1"
         self.lock = threading.Lock()
         self.responses = {}
         self.watch = False
@@ -155,9 +170,52 @@ class Relay:
         self.sender = urllib.request.build_opener(
             _NoRedirect, urllib.request.HTTPSHandler(context=SSL_CTX))
 
+    def _open(self, request, timeout=None):
+        """One run's shared receive/send decision; only an unchallenged 401 retries."""
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        token = self.headers.get("authorization", "").partition(" ")[2]
+        for attempt in range(2):
+            with self.auth_lock:
+                header = not self.legacy_query or self.header_only
+            address = request.full_url
+            headers = {name: value for name, value in request.header_items() if name.lower() != "authorization"}
+            if header:
+                headers["Authorization"] = self.headers["authorization"]
+            else:
+                address += ("&" if "?" in address else "?") + "token=" + urllib.parse.quote(token, safe="")
+            current = urllib.request.Request(address, data=request.data, headers=headers, method=request.get_method())
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("relay request deadline expired")
+            try:
+                response = self.sender.open(current, **({"timeout": remaining} if remaining is not None else {}))
+            except urllib.error.HTTPError as error:
+                response = error
+            status = response.code
+            challenges = ",".join(response.headers.get_all("WWW-Authenticate", []))
+            bearer = status == 401 and re.search(r"(?:^|,)\s*Bearer(?:\s|,|$)", challenges, flags=re.IGNORECASE)
+            with self.auth_lock:
+                if header and 200 <= status < 300 or bearer:
+                    self.header_only = True
+                retry = attempt == 0 and header and status == 401 and self.allow_query_fallback and not self.header_only
+            if retry:
+                response.close()
+                with self.auth_lock:
+                    if self.header_only:
+                        raise response
+                    self.legacy_query = True
+                    if not self.legacy_warned:
+                        self.legacy_warned = True
+                        sys.stderr.write("warning: the session token is now sent in the request address, where servers and proxies may log it.\n")
+                continue
+            if isinstance(response, urllib.error.HTTPError):
+                raise response
+            return response
+        raise RuntimeError("relay authentication did not settle")
+
     def _read_sse(self):
         req = urllib.request.Request(self.events, headers=dict(self.headers, accept="text/event-stream"))
-        with self.sender.open(req) as resp:
+        with self._open(req) as resp:
             self.opened.set()
             for raw in resp:
                 line = raw.decode("utf-8", "ignore").rstrip("\r\n")
@@ -181,9 +239,10 @@ class Relay:
             why = hint(err.code)
             self.open_error = "the relay refused the event stream (HTTP %d)%s" % (err.code, ": " + why if why else "")
         except (OSError, http.client.HTTPException) as err:
+            reason = reason_of(err, self.headers.get("authorization", "").partition(" ")[2])
             if self.opened.is_set():
-                sys.stderr.write("warning: the event stream broke\n")
-            self.open_error = "could not open the event stream"
+                sys.stderr.write("warning: the event stream broke (%s)\n" % reason)
+            self.open_error = "could not open the event stream (%s)" % reason
         self.opened.set()
 
     def start(self):
@@ -225,7 +284,7 @@ class Relay:
             )
             body = b""
             try:
-                self.sender.open(req, timeout=self.send_timeout_ms / 1000.0).close()
+                self._open(req, timeout=self.send_timeout_ms / 1000.0).close()
                 return
             except urllib.error.HTTPError as err:
                 status, headers = err.code, err.headers
@@ -241,7 +300,7 @@ class Relay:
                                "no answer to %s within %d ms. %s" % (method, self.send_timeout_ms, UNKNOWN))
                 self._fail(frame, "network", attempt, "unknown",
                            "the connection failed while sending %s. %s" % (method, UNKNOWN),
-                           detail="network request failed")
+                           detail=reason_of(err, self.headers.get("authorization", "").partition(" ")[2]))
 
             if status != 503 or not is_busy(body):
                 if 400 <= status < 500 and status != 408:

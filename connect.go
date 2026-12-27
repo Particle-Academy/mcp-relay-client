@@ -8,15 +8,17 @@
 // Stdlib only. Run with `go run connect.go ...` or `go build -o connect connect.go`.
 //
 // Usage:
-//   connect <url> tools                  # list the host's tools
-//   connect <url> call <name> ['<json>']  # call a tool (args default {})
-//   connect <url> send '<jsonrpc>'        # send a raw JSON-RPC frame
-//   connect <url> watch                   # stream every frame from the host
+//
+//	connect <url> tools                  # list the host's tools
+//	connect <url> call <name> ['<json>']  # call a tool (args default {})
+//	connect <url> send '<jsonrpc>'        # send a raw JSON-RPC frame
+//	connect <url> watch                   # stream every frame from the host
 //
 // <url> is whatever connection URL you were handed; the token (the "inline
 // key") may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN.
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
+// MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
 //
 // Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
 // one answer that means it was not accepted. Any other failure is reported and
@@ -32,6 +34,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -92,7 +95,9 @@ func retryAfterMs(value string) int {
 
 func hint(status int) string {
 	switch status {
-	case 401, 403:
+	case 401:
+		return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance"
+	case 403:
 		return "the relay rejected the token; the session link may have expired"
 	case 404:
 		return "no such session; check the session id in the link"
@@ -100,9 +105,20 @@ func hint(status int) string {
 	return ""
 }
 
-// Network errors can include request addresses. Report only a safe category.
-func reasonOf(err error) string {
-	return "network request failed"
+// url.Error includes the request address; its inner error carries the useful cause.
+func reasonOf(err error, token string) string {
+	for {
+		var request *url.Error
+		if !errors.As(err, &request) || request.Err == nil {
+			break
+		}
+		err = request.Err
+	}
+	detail := regexp.MustCompile(`(?i)https?://[^\s<>"']+`).ReplaceAllString(err.Error(), "[request address]")
+	if token != "" {
+		detail = strings.ReplaceAll(detail, token, "[credential]")
+	}
+	return detail
 }
 
 const unknown = "Whether it was accepted is unknown, so it was not sent again."
@@ -171,14 +187,16 @@ func endpoints(raw string) (session, inbox, events, poll, authorization string) 
 type frame map[string]any
 
 type relay struct {
-	inbox, events string
-	authorization string
-	client        *http.Client // the receive stream: no timeout
-	sender        *http.Client // one POST at a time
-	mu            sync.Mutex
-	responses     map[any]frame
-	watch         bool
-	opened        chan error // one value: nil once the stream is open
+	inbox, events                                            string
+	authorization                                            string
+	client                                                   *http.Client // the receive stream: no timeout
+	sender                                                   *http.Client // one POST at a time
+	mu                                                       sync.Mutex
+	responses                                                map[any]frame
+	watch                                                    bool
+	opened                                                   chan error // one value: nil once the stream is open
+	authMu                                                   sync.Mutex
+	headerOnly, legacyQuery, warnedQuery, allowQueryFallback bool
 
 	attempts, retryBaseMs, retryMaxMs, sendTimeoutMs, openTimeoutMs int
 }
@@ -189,8 +207,9 @@ func newRelay(inbox, events, authorization string) *relay {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	r := &relay{
-		authorization: authorization,
-		inbox:         inbox, events: events, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, responses: map[any]frame{},
+		allowQueryFallback: os.Getenv("MCP_ALLOW_QUERY_FALLBACK") == "1",
+		authorization:      authorization,
+		inbox:              inbox, events: events, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, responses: map[any]frame{},
 		opened:        make(chan error, 1),
 		attempts:      setting("MCP_SEND_ATTEMPTS", 5, 1),
 		retryBaseMs:   setting("MCP_RETRY_BASE_MS", 500, 0),
@@ -207,6 +226,87 @@ func newRelay(inbox, events, authorization string) *relay {
 	return r
 }
 
+type deadlineBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (body *deadlineBody) Close() error {
+	defer body.cancel()
+	return body.ReadCloser.Close()
+}
+
+// The receive stream and sender share one authentication decision for this run.
+func (r *relay) do(client *http.Client, request *http.Request) (*http.Response, error) {
+	ctx := request.Context()
+	var deadlineCancel context.CancelFunc
+	if client == r.sender {
+		ctx, deadlineCancel = context.WithTimeout(ctx, time.Duration(r.sendTimeoutMs)*time.Millisecond)
+	}
+	defer func() {
+		if deadlineCancel != nil {
+			deadlineCancel()
+		}
+	}()
+	for attempt := 0; attempt < 2; attempt++ {
+		r.authMu.Lock()
+		header := !r.legacyQuery || r.headerOnly
+		r.authMu.Unlock()
+		current := request.Clone(ctx)
+		address := *request.URL
+		current.URL = &address
+		if request.Body != nil {
+			if request.GetBody == nil {
+				return nil, errors.New("relay request body cannot be replayed")
+			}
+			body, err := request.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			current.Body = body
+		}
+		if header {
+			current.Header.Set("Authorization", r.authorization)
+		} else {
+			current.Header.Del("Authorization")
+			query := current.URL.Query()
+			query.Set("token", strings.TrimPrefix(r.authorization, "Bearer "))
+			current.URL.RawQuery = query.Encode()
+		}
+		response, err := client.Do(current)
+		if err != nil {
+			return nil, err
+		}
+		bearer := response.StatusCode == 401 && regexp.MustCompile(`(?i)(?:^|,)\s*Bearer(?:\s|,|$)`).MatchString(strings.Join(response.Header.Values("WWW-Authenticate"), ","))
+		r.authMu.Lock()
+		if header && response.StatusCode/100 == 2 || bearer {
+			r.headerOnly = true
+		}
+		retry := attempt == 0 && header && response.StatusCode == 401 && r.allowQueryFallback && !r.headerOnly && ctx.Err() == nil
+		r.authMu.Unlock()
+		if !retry {
+			if deadlineCancel != nil {
+				response.Body = &deadlineBody{response.Body, deadlineCancel}
+				deadlineCancel = nil
+			}
+			return response, nil
+		}
+		response.Body.Close()
+		r.authMu.Lock()
+		if r.headerOnly || ctx.Err() != nil {
+			r.authMu.Unlock()
+			return response, nil
+		}
+		r.legacyQuery = true
+		if !r.warnedQuery {
+			r.warnedQuery = true
+			fmt.Fprintln(os.Stderr, "warning: the session token is now sent in the request address, where servers and proxies may log it.")
+		}
+		r.authMu.Unlock()
+	}
+	return nil, errors.New("relay authentication did not settle")
+}
+
 func (r *relay) readSSE() {
 	req, err := http.NewRequest(http.MethodGet, r.events, nil)
 	if err != nil {
@@ -214,9 +314,9 @@ func (r *relay) readSSE() {
 		return
 	}
 	req.Header.Set("Authorization", r.authorization)
-	resp, err := r.client.Do(req)
+	resp, err := r.do(r.client, req)
 	if err != nil {
-		r.opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err))
+		r.opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err, strings.TrimPrefix(r.authorization, "Bearer ")))
 		return
 	}
 	defer resp.Body.Close()
@@ -312,13 +412,13 @@ func (r *relay) post(f frame) {
 		// A fresh connection each time: a reused one can die under the POST and
 		// turn a frame that was never sent into an unknown outcome.
 		req.Close = true
-		resp, err := r.sender.Do(req)
+		resp, err := r.do(r.sender, req)
 		if err != nil {
 			var ue *url.Error
 			if errors.As(err, &ue) && ue.Timeout() {
 				fail(f, "timeout", 0, attempt, "unknown", fmt.Sprintf("no answer to %s within %d ms. %s", method, r.sendTimeoutMs, unknown), "")
 			}
-			fail(f, "network", 0, attempt, "unknown", fmt.Sprintf("the connection failed while sending %s. %s", method, unknown), reasonOf(err))
+			fail(f, "network", 0, attempt, "unknown", fmt.Sprintf("the connection failed while sending %s. %s", method, unknown), reasonOf(err, strings.TrimPrefix(r.authorization, "Bearer ")))
 		}
 		status := resp.StatusCode
 		if status/100 == 2 {

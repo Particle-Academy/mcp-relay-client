@@ -68,9 +68,15 @@ served by `@particle-academy/agent-integrations`.
   URL carrying `token=` grants access to the live session. Treat it as a
   credential.
 - **Unreleased header transport:** existing fragment links still parse in all
-  five clients, but network credentials use Bearer headers. An older query-only
-  relay refuses them; no automatic query fallback is implemented. Endpoint
-  debug output now includes a secret `headers` object: never log it.
+  five clients, but network credentials use Bearer headers. Update the relay
+  first, or explicitly set `MCP_ALLOW_QUERY_FALLBACK=1` for an older query-only
+  relay. It defaults off, cannot override a Bearer challenge or prior header
+  acceptance at that origin (including reconnects), and warns once that servers
+  and proxies may log query addresses. An old cross-origin CORS preflight can
+  still block the browser; fallback cannot help. Shell header requests use a
+  private temporary header file rather than exposing the Bearer field in curl's
+  process arguments. Endpoint debug output includes a secret `headers` object:
+  never log it.
 - **`--insecure` / `MCP_INSECURE`** skips TLS verification. Local development
   with self-signed certificates only.
 - **A relay mounted somewhere other than `agent-relay`** needs `--relay` /
