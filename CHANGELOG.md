@@ -12,9 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### Changed
 
-- **BREAKING, unreleased:** all five clients parse existing fragment and query links but send the credential in `Authorization: Bearer`, separately from request addresses. **Update the relay first**, or explicitly set `MCP_ALLOW_QUERY_FALLBACK=1` for an older query-only relay. Fallback defaults off; only a 401 without a Bearer challenge can trigger it, never a Bearer challenge or prior header acceptance, including reconnects. One warning explains that servers and proxies may log query addresses. An older relay's cross-origin CORS preflight may block the browser, where fallback cannot help. Endpoint resolution returns an additional secret `headers` object. Release remains coordinated with the relay change.
+- **BREAKING:** all five clients parse existing fragment and query links but send the credential in `Authorization: Bearer`, separately from request addresses. **Update the relay first**, or explicitly set `MCP_ALLOW_QUERY_FALLBACK=1` for an older query-only relay. Fallback defaults off; only a 401 without a Bearer challenge can trigger it, never a Bearer challenge or prior header acceptance, including reconnects. One warning explains that servers and proxies may log query addresses. An older relay's cross-origin CORS preflight may block the browser, where fallback cannot help. Endpoint resolution returns an additional secret `headers` object. Release remains coordinated with the relay change.
 - Network diagnostics retain connection causes and HTTP statuses while omitting credentials and full request addresses; local configuration refusals still name the setting. Header requests do not follow redirects. Shell requests read the Bearer header from a private temporary file instead of curl's process arguments, and remove it on exit. Explicit legacy mode still exposes the query address.
 
 ## [0.5.1] - 2026-12-26
