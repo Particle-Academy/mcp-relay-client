@@ -35,14 +35,14 @@ async function scenario(client: Client, value: string, flag = false) {
       cwd: root, timeout: 20_000, encoding: "utf8", env: { ...process.env, MCP_INSECURE: value, NODE_TLS_REJECT_UNAUTHORIZED: "1", MCP_CLIENT_LABEL: "", MCP_ALLOW_QUERY_FALLBACK: "", TLS_URL: relay.url(), MCP_OPEN_TIMEOUT_MS: "1000", MCP_SEND_TIMEOUT_MS: "2000" },
     }, (error, stdout, stderr) => done({ code: error ? error.code ?? error.signal ?? "failed" : 0, stdout, stderr })));
     expect(result.stderr).not.toContain(token);
-    return { ...result, accepted: [...relay.accepted] };
+    return { ...result, accepted: [...relay.accepted], seen: [...relay.seen] };
   } finally { await relay.close(); }
 }
 function warns(stderr: string) { return stderr.split("\n").filter((line) => line.includes("MCP_INSECURE")); }
 for (const client of clients) describe(client.name, () => {
   it.each(["", " \t\r\n\v\f", "0", " false ", "NO", "off"])("treats %j as off and refuses the untrusted certificate", async (value) => {
     const result = await scenario(client, value);
-    expect(result.code).not.toBe(0); expect(result.accepted).toEqual([]); expect(warns(result.stderr)).toEqual([]);
+    expect(result.code).not.toBe(0); expect(result.seen).toEqual([]); expect(result.accepted).toEqual([]); expect(warns(result.stderr)).toEqual([]);
   }, 30000);
   it.each(["1", "true", "yes", "on", " TrUe ", "\tYeS\r\n\v\f"])("accepts %j explicitly for a self-signed development relay", async (value) => {
     const result = await scenario(client, value);
@@ -52,7 +52,7 @@ for (const client of clients) describe(client.name, () => {
   }, 30000);
   it.each(["2", "tru", "yes please", "yes\nno", "\u00a0true\u00a0", "\ufeff1"])("warns once for unknown value %j and keeps verification on", async (value) => {
     const result = await scenario(client, value);
-    expect(result.code).not.toBe(0); expect(result.accepted).toEqual([]);
+    expect(result.code).not.toBe(0); expect(result.seen).toEqual([]); expect(result.accepted).toEqual([]);
     expect(warns(result.stderr)).toHaveLength(1); expect(warns(result.stderr)[0]).toMatch(/1.*true.*yes.*on/);
   }, 30000);
 });
