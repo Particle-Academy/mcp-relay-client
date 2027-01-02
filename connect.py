@@ -51,7 +51,18 @@ import urllib.parse
 import urllib.request
 
 RELAY_PATH = os.environ.get("MCP_RELAY_PATH", "agent-relay")
-INSECURE = bool(os.environ.get("MCP_INSECURE"))
+
+
+def insecure_from_env(value):
+    value = (value or "").strip(" \t\r\n\v\f").lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value not in ("", "0", "false", "no", "off"):
+        sys.stderr.write("MCP_INSECURE accepts 1, true, yes, or on to skip TLS verification; unknown value ignored.\n")
+    return False
+
+
+INSECURE = insecure_from_env(os.environ.get("MCP_INSECURE"))
 SSL_CTX = ssl._create_unverified_context() if INSECURE else None
 
 

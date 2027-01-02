@@ -12,6 +12,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `MCP_INSECURE=0`, `false`, `no`, and `off` now keep certificate verification
+  enabled in all five clients. Only `1`, `true`, `yes`, or `on` disable it,
+  ignoring case and surrounding ASCII space, tab, CR, LF, FF and VT. Unknown
+  values warn once without disabling verification. `--insecure` is unchanged.
+  **Consumer action:** use an explicit yes value only for a self-signed local
+  development relay; no action for ordinary verified connections.
+
 ## [0.7.0] - 2027-01-01
 
 ### Security

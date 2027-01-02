@@ -12,6 +12,7 @@
 
 import process from "node:process";
 import { relayAuthFetch } from "./relay-auth.js";
+import { insecureFromEnv } from "./insecure.js";
 import { RelayLabels, relayLabelFetch, requiresLabel, isPollUnavailable } from "./relay-label.js";
 import { createInterface } from "node:readline";
 import { endpoints, type Endpoints } from "./endpoints.js";
@@ -505,7 +506,7 @@ async function main(): Promise<void> {
   let token: string | undefined = process.env.MCP_TOKEN;
   let relayPath: string | undefined = process.env.MCP_RELAY_PATH;
   let clientLabel: string | undefined = process.env.MCP_CLIENT_LABEL;
-  let insecure = !!process.env.MCP_INSECURE;
+  let insecure = insecureFromEnv(process.env.MCP_INSECURE, log);
   const settings = { ...process.env };
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {

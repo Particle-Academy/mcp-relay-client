@@ -240,9 +240,22 @@ type relay struct {
 	attempts, retryBaseMs, retryMaxMs, sendTimeoutMs, openTimeoutMs int
 }
 
+func insecureFromEnv(value string) bool {
+	value = strings.ToLower(strings.Trim(value, " \t\r\n\v\f"))
+	switch value {
+	case "1", "true", "yes", "on":
+		return true
+	case "", "0", "false", "no", "off":
+		return false
+	default:
+		fmt.Fprintln(os.Stderr, "MCP_INSECURE accepts 1, true, yes, or on to skip TLS verification; unknown value ignored.")
+		return false
+	}
+}
+
 func newRelay(inbox, events, authorization string) *relay {
 	tr := &http.Transport{}
-	if os.Getenv("MCP_INSECURE") != "" {
+	if insecureFromEnv(os.Getenv("MCP_INSECURE")) {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	r := &relay{

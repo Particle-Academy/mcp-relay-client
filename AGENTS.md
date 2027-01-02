@@ -94,8 +94,11 @@ served by `@particle-academy/agent-integrations`.
   private temporary header file rather than exposing the Bearer field in curl's
   process arguments. Endpoint debug output includes a secret `headers` object:
   never log it.
-- **`--insecure` / `MCP_INSECURE`** skips TLS verification. Local development
-  with self-signed certificates only.
+- **`--insecure` / `MCP_INSECURE`** skips TLS verification only for the explicit
+  flag or an environment value `1`, `true`, `yes`, or `on` (case-insensitive;
+  ASCII space, tab, CR, LF, FF and VT are trimmed). Empty or `0`, `false`, `no`,
+  `off` keeps verification on. Anything else warns once and keeps it on.
+  Local development with self-signed certificates only.
 - **A relay mounted somewhere other than `agent-relay`** needs `--relay` /
   `MCP_RELAY_PATH`, or the client resolves the wrong endpoints.
 

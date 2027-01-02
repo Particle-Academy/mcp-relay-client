@@ -36,7 +36,15 @@
 //   MCP_OPEN_TIMEOUT_MS=10000  how long to wait for the receive stream to open
 
 // Skip TLS verification for self-signed certs (local dev) — must run before fetch.
-if (process.env.MCP_INSECURE) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+function insecureFromEnv(value: string | undefined): boolean {
+  const normalized = (value ?? "").replace(/^[ \t\r\n\v\f]+|[ \t\r\n\v\f]+$/g, "").toLowerCase();
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (!["", "0", "false", "no", "off"].includes(normalized)) {
+    console.error("MCP_INSECURE accepts 1, true, yes, or on to skip TLS verification; unknown value ignored.");
+  }
+  return false;
+}
+if (insecureFromEnv(process.env.MCP_INSECURE)) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
 /** Labels are routing names, never credentials or a persisted identity. */
 class RelayLabels {

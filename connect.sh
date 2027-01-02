@@ -175,7 +175,17 @@ trap cleanup EXIT
 (umask 077; printf 'Authorization: Bearer %s\n' "$TOKEN" > "$WORK/authorization")
 # MCP_INSECURE=1 skips TLS verification (self-signed certs / local dev only).
 # The rest overrides a ~/.curlrc: curl must never resend a frame on its own.
-CURL_OPTS=(-sS --retry 0 --no-location); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
+CURL_OPTS=(-sS --retry 0 --no-location)
+insecure_value="${MCP_INSECURE:-}"
+# Trim the same six ASCII whitespace characters in every implementation.
+insecure_value="${insecure_value#"${insecure_value%%[!$' \t\r\n\v\f']*}"}"
+insecure_value="${insecure_value%"${insecure_value##*[!$' \t\r\n\v\f']}"}"
+insecure_value=$(printf '%s' "$insecure_value" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+case "$insecure_value" in
+  1|true|yes|on) CURL_OPTS+=(-k) ;;
+  ''|0|false|no|off) ;;
+  *) echo 'MCP_INSECURE accepts 1, true, yes, or on to skip TLS verification; unknown value ignored.' >&2 ;;
+esac
 ENC_TOKEN="${TOKEN//+/%2B}"; ENC_TOKEN="${ENC_TOKEN//\//%2F}"; ENC_TOKEN="${ENC_TOKEN//=/%3D}"
 prepare_request() {
   label_address "$1"; REQUEST_HEADER=1; CURL_REQUEST_OPTS=("${CURL_OPTS[@]}")

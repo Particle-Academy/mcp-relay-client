@@ -177,7 +177,7 @@ bash connect.sh "$URL" call whiteboard_add_sticky '{"x":300,"y":200,"text":"hell
 | `MCP_TOKEN` | `--token <tok>` | — | Token, if not inline in the URL. |
 | `MCP_RELAY_PATH` | `--relay <path>` | `agent-relay` | Relay mount path (apps that mount it elsewhere; `whiteboard-share` is a back-compat alias). |
 | `MCP_CLIENT_LABEL` | `--client-label <label\|auto>` | unset | Routing label, or a random label for this process. Update the relay before enabling it. |
-| `MCP_INSECURE` | `--insecure` | unset | Skip TLS verification (self-signed certs / local dev only). |
+| `MCP_INSECURE` | `--insecure` | unset | Only `1`, `true`, `yes`, or `on` disable TLS verification (case-insensitive; six ASCII whitespace characters trimmed). Empty, `0`, `false`, `no`, and `off` keep verification on. Other values warn once and keep it on. Self-signed development relays only. |
 | `MCP_ALLOW_QUERY_FALLBACK` | env only | `0` | Set exactly `1` for legacy query-only relays. Never overrides a Bearer challenge or prior header acceptance. Warns once before putting the token in request addresses. |
 
 Limits, all whole numbers. The single-file clients read the variables; the npx

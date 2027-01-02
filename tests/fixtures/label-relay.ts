@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createSecureServer } from "node:https";
 import type { AddressInfo } from "node:net";
 export const token = "example_relay_token_123456789";
 
@@ -12,10 +13,13 @@ export class Relay {
   private dropped = false;
   private readonly streams = new Map<ServerResponse, string>();
   private readonly polls = new Map<string, { label: string; frames: Frame[] }>();
-  private readonly server = createServer((req, res) => void this.handle(req, res));
-  constructor(private readonly policy: Policy = {}) {}
+  private readonly server: ReturnType<typeof createServer> | ReturnType<typeof createSecureServer>;
+  constructor(private readonly policy: Policy = {}, private readonly tls?: { key: string; cert: string }) {
+    const handle = (req: IncomingMessage, res: ServerResponse) => void this.handle(req, res);
+    this.server = tls ? createSecureServer(tls, handle) : createServer(handle);
+  }
   async listen() { await new Promise<void>((done) => this.server.listen(0, "127.0.0.1", done)); }
-  url() { return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/share#session=example-session&token=${token}`; }
+  url() { return `${this.tls ? "https" : "http"}://127.0.0.1:${(this.server.address() as AddressInfo).port}/share#session=example-session&token=${token}`; }
   async close() { this.server.closeAllConnections(); await new Promise<void>((done) => this.server.close(() => done())); }
   private async handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
