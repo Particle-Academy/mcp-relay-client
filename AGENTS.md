@@ -50,6 +50,12 @@ served by `@particle-academy/agent-integrations`.
   all flow through.
 - **Environment / flags:** `MCP_TOKEN` / `--token`, `MCP_RELAY_PATH` /
   `--relay` (default `agent-relay`), `MCP_INSECURE` / `--insecure`.
+- **Routing labels:** unset by default. `MCP_CLIENT_LABEL=auto` chooses a random
+  label for this process; a different value sets it manually. The CLI also
+  accepts `--client-label`. The label stays the same on reconnect, without
+  storage or machine/user names. Update agent-integrations to 0.74.0 (or 0.36.2
+  on the 0.4 line) first; then enable `requireClientLabel` on the relay for
+  private replies. Labels are routing, not authentication.
 - **Limits:** `MCP_SEND_ATTEMPTS` (5), `MCP_RETRY_BASE_MS` (500),
   `MCP_RETRY_MAX_MS` (10000), `MCP_SEND_TIMEOUT_MS` (30000),
   `MCP_OPEN_TIMEOUT_MS` (10000) and, for the bridge, `MCP_SEND_QUEUE` (1000). The
@@ -57,11 +63,17 @@ served by `@particle-academy/agent-integrations`.
 
 ## Traps
 
-- **A failed call may still have run.** Every client resends only after
-  HTTP 503 `{"error":"relay_busy"}`. Any other failure comes back as a JSON-RPC
+- **A failed call may still have run.** HTTP 503 `{"error":"relay_busy"}` permits
+  a resend. Other failures normally come back as a JSON-RPC
   error on stdout (code `-32000`); a command also exits 1. If its `error.data.outcome` is
   `unknown`, read the page's state before calling again; if it is
   `not_accepted`, the call did not run.
+  The exception is HTTP 400 with top-level `error: "client_label_required"`:
+  CLI, Python, TypeScript and Go reconnect with one random label and retry the
+  unaccepted send once. Other codes never trigger this. Bash prints
+  `MCP_CLIENT_LABEL=auto` and does not retry; set it and run again. All five
+  support manual and auto labels. For a new process to resume an old channel,
+  use its stable manual label rather than `auto`.
 - **In a one-shot command, the error's id is the id of the frame that failed.** A failed `initialize`
   comes back as id 1, and your own request was never sent.
 - **The token is the only gate.** Both relay endpoints are token-gated, so a

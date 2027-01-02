@@ -24,10 +24,11 @@
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
 // MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
+// MCP_CLIENT_LABEL is a manual routing label or auto; it defaults to no label.
 //
-// Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
-// one answer that means it was not accepted. Any other failure is reported and
-// never resent, because a tool call must not run twice.
+// Sending: HTTP 503 {"error":"relay_busy"} permits resending an unaccepted frame.
+// HTTP 400 with the exact client_label_required code permits one labelled retry,
+// after reconnecting. Other failures are reported without a resend.
 //   MCP_SEND_ATTEMPTS=5        tries per frame, the first included
 //   MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
 //   MCP_RETRY_MAX_MS=10000     longest wait; a Retry-After above it ends the tries
@@ -36,6 +37,73 @@
 
 // Skip TLS verification for self-signed certs (local dev) — must run before fetch.
 if (process.env.MCP_INSECURE) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+
+/** Labels are routing names, never credentials or a persisted identity. */
+class RelayLabels {
+  value: string | undefined;
+  generation = 0;
+  reconnect: (() => Promise<void>) | undefined;
+  constructor(option?: string) {
+    if (option && !option.trim()) throw new Error("client label must not be blank");
+    this.value = option === "auto" ? randomLabel() : option || undefined;
+  }
+  require(): boolean {
+    if (this.value !== undefined) return false;
+    this.value = randomLabel(); this.generation++; return true;
+  }
+  address(raw: string): string {
+    if (this.value === undefined) return raw;
+    const url = new URL(raw); url.searchParams.set("client", this.value); return url.toString();
+  }
+}
+
+function randomLabel(): string {
+  return "client-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function requiresLabel(response: Response): Promise<boolean> {
+  if (response.status !== 400 || !response.body) return false;
+  const reader = response.clone().body!.getReader();
+  const chunks: Uint8Array[] = []; let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      size += value.length; if (size > 16384) return false;
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size); let at = 0;
+    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return body !== null && typeof body === "object" && !Array.isArray(body)
+      && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "client_label_required";
+  } catch { return false; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
+/** Only the new relay's exact refusal proves that a labelled retry is safe. */
+function relayLabelFetch(labels: RelayLabels, request: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const generation = labels.generation;
+    const send = (resetSubscriber = false) => {
+      const url = new URL(labels.address(String(input)));
+      if (resetSubscriber) url.searchParams.delete("subscriber");
+      return request(url, init);
+    };
+    const response = await send();
+    if (!await requiresLabel(response) || init?.signal?.aborted) return response;
+    if (!labels.require() && generation === labels.generation) return response;
+    // A refused send was not queued. Open the new receive leg before retrying
+    // it, and let the consumer retire any old poll subscriber or SSE reader.
+    if ((init?.method ?? "GET").toUpperCase() === "POST") {
+      try { await labels.reconnect?.(); } catch { return response; }
+    }
+    if (init?.signal?.aborted) return response;
+    await response.body?.cancel().catch(() => {});
+    return send(true); // One retry, never another negotiation at this label.
+  };
+}
+
+const relayLabels = new RelayLabels(process.env.MCP_CLIENT_LABEL);
 
 const RELAY_PATH = process.env.MCP_RELAY_PATH || "agent-relay";
 
@@ -144,12 +212,12 @@ function endpoints(rawUrl: string): { session: string; inbox: string; events: st
   if (!session) die("could not determine session from URL");
   return {
     session,
-    inbox: `${base}/${session}/inbox`,
-    events: `${base}/${session}/events?direction=outbound`,
+    inbox: relayLabels.address(`${base}/${session}/inbox`),
+    events: relayLabels.address(`${base}/${session}/events?direction=outbound`),
     // The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a
     // client that only knows about `events` silently receives nothing from
     // behind it.
-    poll: `${base}/${session}/poll?direction=outbound`,
+    poll: relayLabels.address(`${base}/${session}/poll?direction=outbound`),
     headers: { authorization: `Bearer ${token}` },
   };
 }
@@ -169,7 +237,7 @@ async function main(): Promise<void> {
   }
 
   const { inbox, events, headers } = endpoints(url);
-  const request = relayAuthFetch(headers.authorization);
+  const request = relayLabelFetch(relayLabels, relayAuthFetch(headers.authorization));
 
   const limits = {
     attempts: setting("MCP_SEND_ATTEMPTS", 5, 1),
@@ -188,14 +256,16 @@ async function main(): Promise<void> {
 
   // Background SSE reader.
   const ac = new AbortController();
-  const readSSE = async (): Promise<void> => {
-    const res = await request(events, { signal: ac.signal, redirect: "manual", headers: { ...headers, accept: "text/event-stream" } });
+  let receiverAbort = new AbortController();
+  const initialSignal = AbortSignal.any([ac.signal, receiverAbort.signal]);
+  const readSSE = async (signal = initialSignal, onOpen: () => void = () => {}): Promise<void> => {
+    const res = await request(events, { signal, redirect: "manual", headers: { ...headers, accept: "text/event-stream" } });
     if (!res.ok) {
       const why = hint(res.status);
       throw new Error(`the relay refused the event stream (HTTP ${res.status})${why ? `: ${why}` : ""}`);
     }
     if (!res.body) throw new Error("the relay sent no event stream");
-    opened();
+    opened(); onOpen();
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -227,6 +297,22 @@ async function main(): Promise<void> {
     }
   };
 
+  relayLabels.reconnect = async () => {
+    receiverAbort.abort(); receiverAbort = new AbortController();
+    const signal = AbortSignal.any([ac.signal, receiverAbort.signal]);
+    let ready = false;
+    const openAgain = new Promise<void>((resolve, reject) => {
+      void readSSE(signal, () => { ready = true; resolve(); }).catch((error) => {
+        if (signal.aborted) return;
+        if (!ready) reject(error);
+        else process.stderr.write(`warning: the event stream broke (${reasonOf(error)})\n`);
+      });
+    });
+    try {
+      await Promise.race([openAgain, sleep(Math.max(1000, limits.openTimeoutMs)).then(() => { throw new Error("could not reopen the receive stream"); })]);
+    } catch (error) { receiverAbort.abort(); throw error; }
+  };
+
   if (watching) {
     process.stderr.write("# watching (Ctrl-C to stop)\n");
     await readSSE();
@@ -238,6 +324,7 @@ async function main(): Promise<void> {
   const broken = readSSE().then(
     () => new Promise<never>(() => {}),
     (e: unknown) => {
+      if (initialSignal.aborted) return new Promise<never>(() => {});
       if (isOpen) process.stderr.write(`warning: the event stream broke (${reasonOf(e)})\n`);
       return e;
     },

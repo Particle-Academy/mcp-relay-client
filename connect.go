@@ -19,10 +19,11 @@
 //
 // Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
 // MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
+// MCP_CLIENT_LABEL is a manual routing label or auto; it defaults to no label.
 //
-// Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
-// one answer that means it was not accepted. Any other failure is reported and
-// never resent, because a tool call must not run twice.
+// Sending: HTTP 503 {"error":"relay_busy"} permits resending an unaccepted frame.
+// HTTP 400 with the exact client_label_required code permits one labelled retry,
+// after reconnecting. Other failures are reported without a resend.
 //
 //	MCP_SEND_ATTEMPTS=5        tries per frame, the first included
 //	MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
@@ -35,6 +36,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -53,6 +55,38 @@ import (
 func die(msg string) {
 	fmt.Fprintln(os.Stderr, "error: "+msg)
 	os.Exit(1)
+}
+
+func randomLabel() string {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		die("could not create a client label")
+	}
+	return fmt.Sprintf("client-%x", bytes)
+}
+
+func initialLabel() string {
+	value := os.Getenv("MCP_CLIENT_LABEL")
+	if value != "" && strings.TrimSpace(value) == "" {
+		die("client label must not be blank")
+	}
+	if value == "auto" {
+		return randomLabel()
+	}
+	return value
+}
+
+var processLabel = initialLabel()
+
+func labelAddress(address, label string) string {
+	if label == "" {
+		return address
+	}
+	separator := "?"
+	if strings.Contains(address, "?") {
+		separator = "&"
+	}
+	return address + separator + "client=" + url.QueryEscape(label)
 }
 
 func relayPath() string {
@@ -181,6 +215,7 @@ func endpoints(raw string) (session, inbox, events, poll, authorization string) 
 	// The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a client
 	// that only knows about events silently receives nothing from behind it.
 	poll = fmt.Sprintf("%s/%s/poll?direction=outbound", base, session)
+	inbox, events, poll = labelAddress(inbox, processLabel), labelAddress(events, processLabel), labelAddress(poll, processLabel)
 	return
 }
 
@@ -197,6 +232,10 @@ type relay struct {
 	opened                                                   chan error // one value: nil once the stream is open
 	authMu                                                   sync.Mutex
 	headerOnly, legacyQuery, warnedQuery, allowQueryFallback bool
+	clientLabel                                              string
+	streamMu                                                 sync.Mutex
+	stream                                                   io.ReadCloser
+	receiveGeneration                                        uint64
 
 	attempts, retryBaseMs, retryMaxMs, sendTimeoutMs, openTimeoutMs int
 }
@@ -207,6 +246,7 @@ func newRelay(inbox, events, authorization string) *relay {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	r := &relay{
+		clientLabel:        processLabel,
 		allowQueryFallback: os.Getenv("MCP_ALLOW_QUERY_FALLBACK") == "1",
 		authorization:      authorization,
 		inbox:              inbox, events: events, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, responses: map[any]frame{},
@@ -248,13 +288,20 @@ func (r *relay) do(client *http.Client, request *http.Request) (*http.Response, 
 			deadlineCancel()
 		}
 	}()
-	for attempt := 0; attempt < 2; attempt++ {
+	labelRetried := false
+	for attempt := 0; attempt < 3; attempt++ {
 		r.authMu.Lock()
 		header := !r.legacyQuery || r.headerOnly
+		label := r.clientLabel
 		r.authMu.Unlock()
 		current := request.Clone(ctx)
 		address := *request.URL
 		current.URL = &address
+		if label != "" {
+			query := current.URL.Query()
+			query.Set("client", label)
+			current.URL.RawQuery = query.Encode()
+		}
 		if request.Body != nil {
 			if request.GetBody == nil {
 				return nil, errors.New("relay request body cannot be replayed")
@@ -276,6 +323,27 @@ func (r *relay) do(client *http.Client, request *http.Request) (*http.Response, 
 		response, err := client.Do(current)
 		if err != nil {
 			return nil, err
+		}
+		if response.StatusCode == 400 && label == "" && !labelRetried {
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, 16385))
+			response.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(body), response.Body), response.Body}
+			var refusal map[string]json.RawMessage
+			var code string
+			if readErr == nil && len(body) <= 16384 && json.Unmarshal(body, &refusal) == nil && json.Unmarshal(refusal["error"], &code) == nil && code == "client_label_required" {
+				r.authMu.Lock()
+				if r.clientLabel == "" {
+					r.clientLabel = randomLabel()
+				}
+				r.authMu.Unlock()
+				labelRetried = true
+				if request.Method != http.MethodPost || r.reconnect() == nil {
+					response.Body.Close()
+					continue
+				}
+			}
 		}
 		bearer := response.StatusCode == 401 && regexp.MustCompile(`(?i)(?:^|,)\s*Bearer(?:\s|,|$)`).MatchString(strings.Join(response.Header.Values("WWW-Authenticate"), ","))
 		r.authMu.Lock()
@@ -308,15 +376,22 @@ func (r *relay) do(client *http.Client, request *http.Request) (*http.Response, 
 }
 
 func (r *relay) readSSE() {
+	r.streamMu.Lock()
+	generation := r.receiveGeneration
+	r.streamMu.Unlock()
+	r.readSSEFor(generation, r.opened)
+}
+
+func (r *relay) readSSEFor(generation uint64, opened chan error) {
 	req, err := http.NewRequest(http.MethodGet, r.events, nil)
 	if err != nil {
-		r.opened <- errors.New("invalid relay address")
+		opened <- errors.New("invalid relay address")
 		return
 	}
 	req.Header.Set("Authorization", r.authorization)
 	resp, err := r.do(r.client, req)
 	if err != nil {
-		r.opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err, strings.TrimPrefix(r.authorization, "Bearer ")))
+		opened <- fmt.Errorf("could not open the event stream (%s)", reasonOf(err, strings.TrimPrefix(r.authorization, "Bearer ")))
 		return
 	}
 	defer resp.Body.Close()
@@ -325,13 +400,26 @@ func (r *relay) readSSE() {
 		if why := hint(resp.StatusCode); why != "" {
 			err = fmt.Errorf("%w: %s", err, why)
 		}
-		r.opened <- err
+		opened <- err
 		return
 	}
-	r.opened <- nil
+	r.streamMu.Lock()
+	if generation != r.receiveGeneration {
+		r.streamMu.Unlock()
+		return
+	}
+	r.stream = resp.Body
+	r.streamMu.Unlock()
+	opened <- nil
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 1024*1024), 8*1024*1024)
 	for sc.Scan() {
+		r.streamMu.Lock()
+		current := generation == r.receiveGeneration
+		r.streamMu.Unlock()
+		if !current {
+			return
+		}
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data: ") {
 			continue
@@ -350,6 +438,26 @@ func (r *relay) readSSE() {
 			r.responses[normID(id)] = f
 			r.mu.Unlock()
 		}
+	}
+}
+
+func (r *relay) reconnect() error {
+	r.streamMu.Lock()
+	r.receiveGeneration++
+	generation := r.receiveGeneration
+	old := r.stream
+	r.stream = nil
+	r.streamMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	opened := make(chan error, 1)
+	go r.readSSEFor(generation, opened)
+	select {
+	case err := <-opened:
+		return err
+	case <-time.After(time.Duration(max(1000, r.openTimeoutMs)) * time.Millisecond):
+		return errors.New("could not reopen the receive stream")
 	}
 }
 

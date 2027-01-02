@@ -1,8 +1,10 @@
 // The one place the CLI and the stdio bridge POST a frame to the relay.
 //
-// A frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the one
+// This sender repeats frames only after HTTP 503 {"error":"relay_busy"}, the
 // answer that means it was not accepted. After anything else it may have been
 // delivered, and a tool call that runs twice is worse than one that is lost.
+// The label transport can separately negotiate client_label_required once;
+// that fixed refusal proves the original send was never queued.
 //
 // connect.sh, .py, .ts and .go do the same thing by hand; tests/relay-busy.test.ts
 // holds all five to it.

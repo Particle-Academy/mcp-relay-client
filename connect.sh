@@ -25,6 +25,8 @@
 # Env: MCP_TOKEN (token), MCP_RELAY_PATH (relay mount, default agent-relay),
 # MCP_INSECURE (skip TLS), MCP_WAIT_TICKS (reply wait, x 0.2s, default 75).
 # MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
+# MCP_CLIENT_LABEL is a manual routing label or auto; it defaults to no label.
+# A strict relay prints the MCP_CLIENT_LABEL=auto instruction; it is not retried.
 #
 # Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
 # one answer that means it was not accepted. Any other failure is reported and
@@ -101,12 +103,43 @@ EVENTS="$BASE/$SESSION/events?direction=outbound"
 # that only knows about $EVENTS silently receives nothing from behind it.
 POLL="$BASE/$SESSION/poll?direction=outbound"
 
+# Default remains unlabelled for compatibility with older relays. A label is
+# process-local routing only; it says nothing about who holds the token.
+CLIENT_LABEL="${MCP_CLIENT_LABEL:-}"
+if [ "$CLIENT_LABEL" = auto ]; then
+  LABEL_RANDOM=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \r\n')
+  [[ "$LABEL_RANDOM" =~ ^[a-f0-9]{32}$ ]] || { echo "error: could not create a client label" >&2; exit 2; }
+  CLIENT_LABEL="client-$LABEL_RANDOM"
+fi
+[[ ! "$CLIENT_LABEL" =~ ^[[:space:]]+$ ]] || { echo "error: client label must not be blank" >&2; exit 2; }
+ENC_CLIENT=""
+encode_client() {
+  local LC_ALL=C char i
+  for ((i=0; i<${#CLIENT_LABEL}; i++)); do
+    char="${CLIENT_LABEL:i:1}"
+    case "$char" in
+      [a-zA-Z0-9.~_-]) ENC_CLIENT+="$char" ;;
+      *) printf -v ENC_CLIENT '%s%%%02X' "$ENC_CLIENT" "'$char" ;;
+    esac
+  done
+}
+encode_client
+label_address() {
+  REQUEST_URL="$1"
+  if [ -n "$ENC_CLIENT" ]; then
+    case "$REQUEST_URL" in *\?*) REQUEST_URL+="&client=$ENC_CLIENT";; *) REQUEST_URL+="?client=$ENC_CLIENT";; esac
+  fi
+}
+
 # Conformance hook: print the resolved endpoints and exit, so this script can be
 # asserted against conformance/endpoints.json in CI like every other
 # implementation of this contract. Without it the shell client is never executed
 # by any test and drifts freely, which is what happened.
 if [ "$CMD" = "--print-endpoints" ]; then
-  printf '{"session":"%s","inbox":"%s","events":"%s","poll":"%s","headers":{"authorization":"Bearer %s"}}\n' "$SESSION" "$INBOX" "$EVENTS" "$POLL" "$TOKEN"
+  label_address "$INBOX"; VIEW_INBOX="$REQUEST_URL"
+  label_address "$EVENTS"; VIEW_EVENTS="$REQUEST_URL"
+  label_address "$POLL"; VIEW_POLL="$REQUEST_URL"
+  printf '{"session":"%s","inbox":"%s","events":"%s","poll":"%s","headers":{"authorization":"Bearer %s"}}\n' "$SESSION" "$VIEW_INBOX" "$VIEW_EVENTS" "$VIEW_POLL" "$TOKEN"
   exit 0
 fi
 
@@ -145,7 +178,7 @@ trap cleanup EXIT
 CURL_OPTS=(-sS --retry 0 --no-location); [ -n "${MCP_INSECURE:-}" ] && CURL_OPTS+=(-k)
 ENC_TOKEN="${TOKEN//+/%2B}"; ENC_TOKEN="${ENC_TOKEN//\//%2F}"; ENC_TOKEN="${ENC_TOKEN//=/%3D}"
 prepare_request() {
-  REQUEST_URL="$1"; REQUEST_HEADER=1; CURL_REQUEST_OPTS=("${CURL_OPTS[@]}")
+  label_address "$1"; REQUEST_HEADER=1; CURL_REQUEST_OPTS=("${CURL_OPTS[@]}")
   if [ -f "$WORK/legacy-query" ] && [ ! -f "$WORK/header-only" ]; then
     REQUEST_HEADER=0
     case "$REQUEST_URL" in *\?*) REQUEST_URL+="&token=$ENC_TOKEN";; *) REQUEST_URL+="?token=$ENC_TOKEN";; esac
@@ -177,6 +210,18 @@ hint() { # $1=HTTP status — what it usually means
   esac
 }
 
+# Without a JSON runtime, do not negotiate by guessing at a response body.
+# Recognise the relay's top-level code only to give a fixed local instruction;
+# never resend a frame or change the receive stream automatically here.
+label_instruction() {
+  local body whitespace=$'[ \t\r\n]*' pattern
+  if [ "${2:-}" = headers ]; then body=$(sed '1,/^[[:space:]]*$/d' "$1" | head -c 16384)
+  else body=$(head -c 16384 "$1"); fi
+  pattern="^${whitespace}\\{${whitespace}\"error\"${whitespace}:${whitespace}\"client_label_required\"${whitespace}(,|\\})"
+  [[ "$body" =~ $pattern ]] || return 1
+  printf '%s' 'the relay requires a routing label; run again with MCP_CLIENT_LABEL=auto (or set a label yourself)'
+}
+
 # Send nothing until the receive stream is open: a relay that does not hold
 # frames for a late subscriber would drop the reply.
 wait_open() {
@@ -192,6 +237,7 @@ wait_open() {
         continue
       fi
       why=$(hint "$status")
+      if [ "$status" = 400 ] && label_note=$(label_instruction "$SSE_FILE" headers); then why="$label_note"; fi
       echo "error: the relay refused the event stream (HTTP $status)${why:+: $why}. Nothing was sent." >&2
       return 1
     fi
@@ -281,7 +327,10 @@ post() { # $1=frame $2=its id as JSON, empty for a notification
     if [ "$code" != 503 ] || ! is_busy; then
       case "$code" in
         408) ;;
-        4*) fail rejected "$code" "$attempt" not_accepted "$method" "$id" "the relay refused $method with HTTP $code. It was not accepted." "$(hint "$code")"; return 1 ;;
+        4*)
+          detail=$(hint "$code")
+          if [ "$code" = 400 ] && label_note=$(label_instruction "$WORK/body"); then detail="$label_note"; fi
+          fail rejected "$code" "$attempt" not_accepted "$method" "$id" "the relay refused $method with HTTP $code. It was not accepted." "$detail"; return 1 ;;
       esac
       fail rejected "$code" "$attempt" unknown "$method" "$id" "the relay answered $method with HTTP $code. $unknown"
       return 1

@@ -20,7 +20,7 @@ live browser surface**.
 
 ## Zero-install (npx) — recommended
 
-Unreleased header transport: all five clients still read existing fragment
+All five clients read existing fragment
 links (preferred) and query links, but send the credential in a Bearer header,
 not in the inbox/events/poll addresses. **Update the relay first.** For a legacy
 query-only relay, explicitly set `MCP_ALLOW_QUERY_FALLBACK=1`; it defaults off in
@@ -110,6 +110,30 @@ is never sent to a server or written to its logs.
 The client derives the relay endpoints (`…/<session>/inbox` and
 `…/<session>/events`), the session id, and the token from the URL.
 
+## Routing labels
+
+**Update the relay first:** use agent-integrations 0.74.0 or the 0.4 maintenance
+release 0.36.2. Leave labels unset for older relays. All five clients remain
+unlabelled by default for compatibility. Set `MCP_CLIENT_LABEL=auto` to create
+a random routing label for this process, or set a value yourself. The npx CLI
+also accepts `--client-label <label|auto>`. Every send and receive uses that
+label, including reconnects; nothing is stored and no machine or user name is
+used. A new process with `auto` gets a new label. Use a stable manual label to
+resume the same channel, and different labels for independent clients.
+
+To keep replies private, update the relay, then enable its `requireClientLabel`
+option. When that relay returns HTTP 400 with the exact top-level code
+`client_label_required`, the CLI, Python, TypeScript and Go clients choose one
+random label, reconnect and retry once. A refused send was not queued, so that
+retry does not execute it twice. Other refusals do not trigger labelling.
+**Bash does not negotiate or retry:** it prints the instruction to run again
+with `MCP_CLIENT_LABEL=auto`, without requiring jq, Python or Node. Manual and
+`auto` labels work in Bash too. A query-only maintenance relay still needs the
+existing explicit `MCP_ALLOW_QUERY_FALLBACK=1` option.
+
+A label separates channels; it does not authenticate a person. Anyone with
+the session token can choose any label. Share tokens only with trusted clients.
+
 ## Commands
 
 With the npx CLI (`npx -y mcp-relay-client <url> …`) or any single-file client
@@ -140,6 +164,7 @@ bash connect.sh "$URL" call whiteboard_add_sticky '{"x":300,"y":200,"text":"hell
 |---|---|---|---|
 | `MCP_TOKEN` | `--token <tok>` | — | Token, if not inline in the URL. |
 | `MCP_RELAY_PATH` | `--relay <path>` | `agent-relay` | Relay mount path (apps that mount it elsewhere; `whiteboard-share` is a back-compat alias). |
+| `MCP_CLIENT_LABEL` | `--client-label <label\|auto>` | unset | Routing label, or a random label for this process. Update the relay before enabling it. |
 | `MCP_INSECURE` | `--insecure` | unset | Skip TLS verification (self-signed certs / local dev only). |
 | `MCP_ALLOW_QUERY_FALLBACK` | env only | `0` | Set exactly `1` for legacy query-only relays. Never overrides a Bearer challenge or prior header acceptance. Warns once before putting the token in request addresses. |
 
@@ -157,11 +182,15 @@ CLI takes the flags too.
 
 ## When a frame is not accepted
 
-Every client sends a frame again after exactly one answer: HTTP 503
+Every client can send a frame again after HTTP 503
 with the body `{"error":"relay_busy"}`, which means the relay did not take it.
 Frames go out one at a time, so a later frame never overtakes a busy one.
 
-Every other failure is reported and **never resent**, because the frame may have
+The exact `client_label_required` negotiation above is the other safe retry,
+once in a run, in the four clients that support it. Bash prints the instruction
+instead. No other refusal enables a new label or a resend.
+
+Other failures are reported and **never resent**, because the frame may have
 been delivered and a tool call must not run twice. The reason goes to stderr, and
 a request with an id gets a JSON-RPC error on stdout. A command then exits 1; the
 stdio bridge carries on with the next frame.

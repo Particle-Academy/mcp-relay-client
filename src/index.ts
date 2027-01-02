@@ -12,6 +12,7 @@
 
 import process from "node:process";
 import { relayAuthFetch } from "./relay-auth.js";
+import { RelayLabels, relayLabelFetch, requiresLabel } from "./relay-label.js";
 import { createInterface } from "node:readline";
 import { endpoints, type Endpoints } from "./endpoints.js";
 import {
@@ -68,6 +69,7 @@ As an MCP server (mount a live browser session in any MCP client):
 Options / env
   --token <tok>     MCP_TOKEN      session token (if not in the URL)
   --relay <path>    MCP_RELAY_PATH relay mount path (default agent-relay)
+  --client-label <label|auto> MCP_CLIENT_LABEL routing label (default none)
   MCP_ALLOW_QUERY_FALLBACK=1      opt into an old relay; defaults off, warns once
   --insecure        MCP_INSECURE   skip TLS verification (self-signed, local dev)
   --help -h         --version -v
@@ -94,12 +96,14 @@ const describe = (failure: Failure): string => failure.message + (failure.detail
 const print = (text: string): Promise<void> => new Promise((done) => process.stdout.write(text, () => done()));
 
 type PollPayload = { subscriber?: string; frames?: Array<Frame | string> };
+class LabelRefused extends Error {}
 
 async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal, headers: Record<string, string>, request: typeof fetch): Promise<PollPayload> {
   const suffix = `${url}&wait=${wait}${subscriber ? `&subscriber=${encodeURIComponent(subscriber)}` : ""}`;
   const res = await request(suffix, { signal, redirect: "manual", headers: { ...headers, accept: "application/json", "cache-control": "no-cache" } });
   if (!res.ok) {
     const why = hint(res.status);
+    if (await requiresLabel(res)) throw new LabelRefused(`refused the receive leg (HTTP ${res.status})`);
     throw new Error(`refused the receive leg (HTTP ${res.status})${why ? `: ${why}` : ""}`);
   }
   return (await res.json()) as PollPayload;
@@ -151,7 +155,7 @@ async function readPoll(
  * not get through is answered with a JSON-RPC error, so the client never waits
  * for a reply that cannot come; a notification is reported on stderr only.
  */
-async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch): Promise<void> {
+async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch, labels: RelayLabels): Promise<void> {
   const ac = new AbortController();
   let closing = false;
   const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
@@ -179,22 +183,32 @@ async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch): Pro
   let opened!: () => void;
   const open = new Promise<void>((resolve) => { opened = resolve; });
   const openDeadline = sleep(Math.max(1000, limits.openTimeoutMs));
+  let receiverAbort: AbortController | undefined;
+  let relabelOpened: { resolve(): void; reject(error: unknown): void } | undefined;
+  labels.reconnect = () => new Promise<void>((resolve, reject) => {
+    isOpen = false; relabelOpened = { resolve, reject }; receiverAbort?.abort();
+  });
 
   // Relay → stdout. Long-poll is the CDN-safe path and does not pin a PHP SSE worker.
   void (async () => {
     let attempt = 0;
     while (!closing) {
+      receiverAbort = new AbortController();
+      const signal = AbortSignal.any([ac.signal, receiverAbort.signal]);
       try {
-        const first = await openPoll(ep.poll, limits, ac.signal, ep.headers, request);
+        const first = await openPoll(ep.poll, limits, signal, ep.headers, request);
         framesOf(first).forEach(receive);
         attempt = 0;
         isOpen = true;
         opened();
-        await readPoll(ep.poll, first.subscriber ?? "", receive, ac.signal, ep.headers, request);
+        relabelOpened?.resolve(); relabelOpened = undefined;
+        await readPoll(ep.poll, first.subscriber ?? "", receive, signal, ep.headers, request);
       } catch (e) {
         if (closing) return;
+        if (signal.aborted && relabelOpened) continue;
+        relabelOpened?.reject(e); relabelOpened = undefined;
         openError = `relay ${reasonOf(e)}`;
-        if (e instanceof Error && /\(HTTP (401|403|410)\)/.test(e.message)) {
+        if (e instanceof LabelRefused || (e instanceof Error && /\(HTTP (401|403|410)\)/.test(e.message))) {
           isOpen = false;
           opened();
           log(openError);
@@ -288,15 +302,11 @@ async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch): Pro
 }
 
 /** One-shot request/response over the relay (tools | call | send). */
-async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[], httpRequest: typeof fetch): Promise<void> {
+async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[], httpRequest: typeof fetch, labels: RelayLabels): Promise<void> {
   const ac = new AbortController();
   const pending = new Map<number | string, (f: Frame) => void>();
 
-  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers, httpRequest).catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
-  readPoll(
-    ep.poll,
-    opened.subscriber ?? "",
-    (frame) => {
+  const receive = (frame: Frame) => {
       if (frame.method === "notifications/agent_activity") {
         const params = frame.params as { source?: string; action?: string; meta?: unknown; target?: { label?: string } } | undefined;
         if (params?.source === "user" && pending.size > 0) {
@@ -320,11 +330,18 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
         pending.get(frame.id)!(frame);
         pending.delete(frame.id);
       }
-    },
-    ac.signal,
-    ep.headers,
-    httpRequest,
-  ).catch((error) => { if (!ac.signal.aborted) log(reasonOf(error)); });
+  };
+  let receiverAbort: AbortController | undefined;
+  const connect = async () => {
+    receiverAbort?.abort(); receiverAbort = new AbortController();
+    const signal = AbortSignal.any([ac.signal, receiverAbort.signal]);
+    const opened = await openPoll(ep.poll, limits, signal, ep.headers, httpRequest);
+    framesOf(opened).forEach(receive);
+    void readPoll(ep.poll, opened.subscriber ?? "", receive, signal, ep.headers, httpRequest)
+      .catch((error) => { if (!signal.aborted) log(reasonOf(error)); });
+  };
+  labels.reconnect = connect;
+  await connect().catch((e) => die(`relay ${reasonOf(e)}. Nothing was sent.`));
 
   // Send one frame, or report why not and exit.
   const post = async (frame: Frame, settled: () => boolean = () => false): Promise<void> => {
@@ -435,6 +452,7 @@ async function main(): Promise<void> {
   // Pull options out, leaving positional [url, cmd, ...rest].
   let token: string | undefined = process.env.MCP_TOKEN;
   let relayPath: string | undefined = process.env.MCP_RELAY_PATH;
+  let clientLabel: string | undefined = process.env.MCP_CLIENT_LABEL;
   let insecure = !!process.env.MCP_INSECURE;
   const settings = { ...process.env };
   const positional: string[] = [];
@@ -442,6 +460,10 @@ async function main(): Promise<void> {
     const a = argv[i]!;
     if (a === "--token") token = argv[++i];
     else if (a === "--relay") relayPath = argv[++i];
+    else if (a === "--client-label") {
+      clientLabel = argv[++i];
+      if (clientLabel === undefined) die("--client-label needs a label or auto");
+    }
     else if (a === "--insecure") insecure = true;
     else if (LIMIT_FLAGS.has(a)) settings[LIMIT_FLAGS.get(a)!] = argv[++i] ?? "nothing";
     else positional.push(a);
@@ -457,12 +479,13 @@ async function main(): Promise<void> {
   if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 
   const limits = readLimits(settings);
-  const ep = endpoints(url, { token, relayPath });
-  const request = relayAuthFetch(ep.headers.authorization, process.env.MCP_ALLOW_QUERY_FALLBACK === "1", log);
+  const labels = new RelayLabels(clientLabel);
+  const ep = endpoints(url, { token, relayPath, clientLabel: labels.value });
+  const request = relayLabelFetch(labels, relayAuthFetch(ep.headers.authorization, process.env.MCP_ALLOW_QUERY_FALLBACK === "1", log));
 
-  if (!cmd) return bridge(ep, limits, request); // default: stdio MCP server bridge
+  if (!cmd) return bridge(ep, limits, request, labels); // default: stdio MCP server bridge
   if (cmd === "watch") return watch(ep, limits, request);
-  return command(ep, limits, cmd, rest, request);
+  return command(ep, limits, cmd, rest, request, labels);
 }
 
 main().catch((e) => die(e instanceof RelayClientError ? e.message : reasonOf(e)));

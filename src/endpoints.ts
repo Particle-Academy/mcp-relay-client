@@ -9,6 +9,8 @@ export type EndpointOptions = {
   token?: string;
   /** Relay mount path. Default "agent-relay" (the agent-integrations broker). */
   relayPath?: string;
+  /** A caller-selected routing label, already resolved when using "auto". */
+  clientLabel?: string;
 };
 
 /**
@@ -55,11 +57,12 @@ export function endpoints(rawUrl: string, opts: EndpointOptions = {}): Endpoints
   if (!/^[A-Za-z0-9._~+\/-]+=*$/.test(token)) throw new RelayClientError("invalid relay token for a Bearer header");
   if (!session) throw new RelayClientError("could not determine session id from URL");
 
+  const label = opts.clientLabel ? `client=${encodeURIComponent(opts.clientLabel)}` : "";
   return {
     session,
-    inbox: `${base}/${session}/inbox`,
-    events: `${base}/${session}/events?direction=outbound`,
-    poll: `${base}/${session}/poll?direction=outbound`,
+    inbox: `${base}/${session}/inbox${label ? `?${label}` : ""}`,
+    events: `${base}/${session}/events?direction=outbound${label ? `&${label}` : ""}`,
+    poll: `${base}/${session}/poll?direction=outbound${label ? `&${label}` : ""}`,
     headers: { authorization: `Bearer ${token}` },
   };
 }

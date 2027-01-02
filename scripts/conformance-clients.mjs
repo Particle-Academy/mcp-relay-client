@@ -73,7 +73,9 @@ for (const client of CLIENTS) {
   for (const c of fixtures.cases) {
     // The clients take the relay path from MCP_RELAY_PATH, not a flag.
     const env = { ...process.env };
-    if (c.options?.relayPath) env.MCP_RELAY_PATH = c.options.relayPath;
+    env.MCP_RELAY_PATH = c.options?.relayPath ?? fixtures.defaults.relayPath;
+    env.MCP_TOKEN = c.options?.token ?? "";
+    env.MCP_CLIENT_LABEL = c.options?.clientLabel ?? "";
 
     const [cmd, args] = client.run(c.url);
     let actual;

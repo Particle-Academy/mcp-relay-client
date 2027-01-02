@@ -216,6 +216,22 @@
           "authorization": "Bearer T17"
         }
       }
+    },
+    {
+      "name": "a caller-selected label accompanies a fragment link",
+      "url": "https://example.com/share#session=example-session&token=example-token",
+      "options": {
+        "clientLabel": "worker-17"
+      },
+      "expect": {
+        "session": "example-session",
+        "inbox": "https://example.com/agent-relay/example-session/inbox?client=worker-17",
+        "events": "https://example.com/agent-relay/example-session/events?direction=outbound&client=worker-17",
+        "poll": "https://example.com/agent-relay/example-session/poll?direction=outbound&client=worker-17",
+        "headers": {
+          "authorization": "Bearer example-token"
+        }
+      }
     }
   ],
   "errors": [

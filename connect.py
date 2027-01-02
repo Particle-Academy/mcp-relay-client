@@ -23,10 +23,11 @@ may be in it (#token=…, ?token=… or ?key=…) or supplied via MCP_TOKEN. For
 
 Env: MCP_TOKEN, MCP_RELAY_PATH (default agent-relay), MCP_INSECURE (skip TLS).
 MCP_ALLOW_QUERY_FALLBACK=1 explicitly enables old-relay compatibility (default off).
+MCP_CLIENT_LABEL is a manual routing label or auto; it defaults to no label.
 
-Sending: a frame is sent again ONLY after HTTP 503 {"error":"relay_busy"}, the
-one answer that means it was not accepted. Any other failure is reported and
-never resent, because a tool call must not run twice.
+Sending: HTTP 503 {"error":"relay_busy"} permits resending an unaccepted frame.
+HTTP 400 with the exact client_label_required code permits one labelled retry,
+after reconnecting. Other failures are reported without a resend.
   MCP_SEND_ATTEMPTS=5        tries per frame, the first included
   MCP_RETRY_BASE_MS=500      first wait, doubling; a longer Retry-After wins
   MCP_RETRY_MAX_MS=10000     longest wait; a Retry-After above it ends the tries
@@ -35,9 +36,11 @@ never resent, because a tool call must not run twice.
 """
 import email.utils
 import http.client
+import io
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -55,6 +58,25 @@ SSL_CTX = ssl._create_unverified_context() if INSECURE else None
 def die(msg):
     sys.stderr.write("error: " + msg + "\n")
     sys.exit(1)
+
+
+def initial_label():
+    value = os.environ.get("MCP_CLIENT_LABEL") or ""
+    if value and not value.strip():
+        die("client label must not be blank")
+    return "client-" + secrets.token_hex(16) if value == "auto" else value
+
+
+CLIENT_LABEL = initial_label()
+
+
+def label_address(address, label):
+    if not label:
+        return address
+    parts = urllib.parse.urlsplit(address)
+    query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if key != "client"]
+    query.append(("client", label))
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 def reason_of(error, token):
@@ -144,7 +166,7 @@ def endpoints(url):
     # The CDN-safe receive leg. Cloudflare's HTTP/3 edge resets SSE, so a client
     # that only knows about `events` silently receives nothing from behind it.
     poll = "%s/%s/poll?direction=outbound" % (base, session)
-    return session, inbox, events, poll, {"authorization": "Bearer " + token}
+    return session, label_address(inbox, CLIENT_LABEL), label_address(events, CLIENT_LABEL), label_address(poll, CLIENT_LABEL), {"authorization": "Bearer " + token}
 
 
 class Relay:
@@ -153,6 +175,9 @@ class Relay:
         self.events = events
         self.headers = headers
         self.auth_lock = threading.Lock()
+        self.client_label = CLIENT_LABEL
+        self.receive_generation = 0
+        self.stream = None
         self.header_only = False
         self.legacy_query = False
         self.legacy_warned = False
@@ -174,10 +199,12 @@ class Relay:
         """One run's shared receive/send decision; only an unchallenged 401 retries."""
         deadline = time.monotonic() + timeout if timeout is not None else None
         token = self.headers.get("authorization", "").partition(" ")[2]
-        for attempt in range(2):
+        label_retried = False
+        for attempt in range(3):
             with self.auth_lock:
                 header = not self.legacy_query or self.header_only
-            address = request.full_url
+                label = self.client_label
+            address = label_address(request.full_url, label)
             headers = {name: value for name, value in request.header_items() if name.lower() != "authorization"}
             if header:
                 headers["Authorization"] = self.headers["authorization"]
@@ -192,6 +219,31 @@ class Relay:
             except urllib.error.HTTPError as error:
                 response = error
             status = response.code
+            if status == 400 and not label and not label_retried:
+                try:
+                    body = response.read(16385)
+                except (OSError, http.client.HTTPException):
+                    body = b""
+                # Keep an unrelated refusal readable for the existing caller.
+                replacement = urllib.error.HTTPError(request.full_url, status, response.reason, response.headers, io.BytesIO(body))
+                response.close()
+                response = replacement
+                try:
+                    decoded = json.loads(body) if len(body) <= 16384 else None
+                except (ValueError, UnicodeError):
+                    decoded = None
+                if isinstance(decoded, dict) and decoded.get("error") == "client_label_required":
+                    with self.auth_lock:
+                        if not self.client_label:
+                            self.client_label = "client-" + secrets.token_hex(16)
+                    label_retried = True
+                    if request.get_method() == "POST":
+                        try:
+                            self._reconnect()
+                        except OSError:
+                            raise response
+                    response.close()
+                    continue
             challenges = ",".join(response.headers.get_all("WWW-Authenticate", []))
             bearer = status == 401 and re.search(r"(?:^|,)\s*Bearer(?:\s|,|$)", challenges, flags=re.IGNORECASE)
             with self.auth_lock:
@@ -213,11 +265,17 @@ class Relay:
             return response
         raise RuntimeError("relay authentication did not settle")
 
-    def _read_sse(self):
+    def _read_sse(self, generation):
         req = urllib.request.Request(self.events, headers=dict(self.headers, accept="text/event-stream"))
         with self._open(req) as resp:
+            with self.lock:
+                if generation != self.receive_generation:
+                    return
+                self.stream = resp
             self.opened.set()
             for raw in resp:
+                if generation != self.receive_generation:
+                    return
                 line = raw.decode("utf-8", "ignore").rstrip("\r\n")
                 if not line.startswith("data: "):
                     continue
@@ -232,24 +290,47 @@ class Relay:
                     with self.lock:
                         self.responses[frame["id"]] = frame
 
-    def _receive(self):
+    def _receive(self, generation):
+        error = None
         try:
-            self._read_sse()
+            self._read_sse(generation)
         except urllib.error.HTTPError as err:
             why = hint(err.code)
-            self.open_error = "the relay refused the event stream (HTTP %d)%s" % (err.code, ": " + why if why else "")
+            error = "the relay refused the event stream (HTTP %d)%s" % (err.code, ": " + why if why else "")
         except (OSError, http.client.HTTPException) as err:
             reason = reason_of(err, self.headers.get("authorization", "").partition(" ")[2])
-            if self.opened.is_set():
+            if self.opened.is_set() and generation == self.receive_generation:
                 sys.stderr.write("warning: the event stream broke (%s)\n" % reason)
-            self.open_error = "could not open the event stream (%s)" % reason
-        self.opened.set()
+            error = "could not open the event stream (%s)" % reason
+        with self.lock:
+            if generation == self.receive_generation:
+                self.open_error = error
+                self.opened.set()
+
+    def _reconnect(self):
+        with self.lock:
+            self.receive_generation += 1
+            generation = self.receive_generation
+            stream = self.stream
+            self.open_error = None
+            self.opened.clear()
+        # Wake an old urllib reader without closing its buffered file from a
+        # different thread. Its own context manager closes it after shutdown.
+        connection = getattr(getattr(getattr(stream, "fp", None), "raw", None), "_sock", None)
+        if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        threading.Thread(target=self._receive, args=(generation,), daemon=True).start()
+        if not self.opened.wait(max(1.0, self.open_timeout_ms / 1000.0)) or self.open_error:
+            raise OSError("could not reopen the receive stream")
 
     def start(self):
         """Open the receive stream, and return only once it is open: a relay that
         does not hold frames for a late subscriber would drop the reply."""
         began = time.time()
-        threading.Thread(target=self._receive, daemon=True).start()
+        threading.Thread(target=self._receive, args=(self.receive_generation,), daemon=True).start()
         time.sleep(1.0)  # let the subscription register (pings host: peer_joined)
         if not self.opened.wait(max(0.0, self.open_timeout_ms / 1000.0 - (time.time() - began))):
             sys.stderr.write("warning: the event stream has not opened after %d ms; sending anyway, "

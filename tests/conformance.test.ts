@@ -5,7 +5,7 @@ import { endpoints } from "../src/endpoints.js";
 type Case = {
   name: string;
   url: string;
-  options?: { relayPath?: string; token?: string };
+  options?: Parameters<typeof endpoints>[1];
   expect: { session: string; inbox: string; events: string; poll: string; headers: { authorization: string } };
 };
 type ErrorCase = { name: string; url: string; expectErrorContains: string };

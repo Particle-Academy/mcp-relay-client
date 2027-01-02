@@ -43,8 +43,14 @@ to land in all five implementations and in the table together.
 (with its stdio bridge) as real processes against a fake relay. A change to
 sending lands in all five together. The CLI's half is `src/relay-sender.ts`.
 
-- Only HTTP 503 with the body `{"error":"relay_busy"}` may be resent. HTTP
-  libraries resend on their own: a followed redirect or curl's `--retry` is a
+- HTTP 503 with the body `{"error":"relay_busy"}` may be resent. The exact
+  HTTP 400 `client_label_required` code also permits one label negotiation in
+  CLI, Python, TypeScript and Go. Reopen the receive leg before retrying an
+  unaccepted send; never negotiate twice. Bash prints the
+  `MCP_CLIENT_LABEL=auto` instruction instead, keeping its Bash+curl contract.
+  `tests/client-label.test.ts` drives all five against an HTTP boundary;
+  `tests/label-transport.test.ts` holds the parser and retry guards.
+  HTTP libraries resend on their own: a followed redirect or curl's `--retry` is a
   second delivery, so every client turns those off.
 - Each client opens the receive leg before the first POST: the single-file ones
   wait for the SSE response headers, the CLI for its first long-poll answer.

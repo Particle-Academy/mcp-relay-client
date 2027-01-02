@@ -12,6 +12,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- All five clients can use `MCP_CLIENT_LABEL` (a manual value or `auto`) on
+  every send and receive, keeping it across reconnects. The CLI also accepts
+  `--client-label`. Labels remain off by default for older relays. **Consumer
+  action:** update agent-integrations to 0.74.0, or 0.36.2 on its 0.4 line,
+  before enabling labels; then enable the relay's `requireClientLabel` option
+  for private replies. A label is routing, not proof of identity.
+- On the exact `client_label_required` refusal, CLI, Python, TypeScript and Go
+  reconnect with a random label and retry the unaccepted operation once.
+  Bash instead prints the `MCP_CLIENT_LABEL=auto` instruction without a retry
+  or an added parser dependency. Other failures keep their existing behavior.
+  Download the standalone `connect.*` file again to receive this change.
+
 ## [0.6.0] - 2026-12-26
 
 ### Changed
