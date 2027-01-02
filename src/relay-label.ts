@@ -21,23 +21,35 @@ function randomLabel(): string {
   return "client-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function requiresLabel(response: Response): Promise<boolean> {
-  if (response.status !== 400 || !response.body) return false;
+async function refusalBody(response: Response): Promise<unknown> {
+  if (!response.body) return undefined;
   const reader = response.clone().body!.getReader();
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
-      size += value.length; if (size > 16384) return false;
+      size += value.length; if (size > 16384) return undefined;
       chunks.push(value);
     }
     const bytes = new Uint8Array(size); let at = 0;
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    return body !== null && typeof body === "object" && !Array.isArray(body)
-      && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "client_label_required";
-  } catch { return false; }
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch { return undefined; }
   finally { void reader.cancel().catch(() => {}); }
+}
+
+export async function requiresLabel(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  const body = await refusalBody(response);
+  return body !== null && typeof body === "object" && !Array.isArray(body)
+    && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "client_label_required";
+}
+
+export async function isPollUnavailable(response: Response): Promise<boolean> {
+  if (response.status !== 404) return false;
+  const body = await refusalBody(response);
+  return body !== null && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1
+    && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "not_found";
 }
 
 /** Only the new relay's exact refusal proves that a labelled retry is safe. */

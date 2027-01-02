@@ -2,9 +2,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 export const token = "example_relay_token_123456789";
 
-type Seen = { method: string; label: string; subscriber: string; authorization: string | undefined; tokenInQuery: boolean };
+type Seen = { method: string; path: string; label: string; subscriber: string; authorization: string | undefined; tokenInQuery: boolean };
 type Frame = { jsonrpc: string; method?: string; id?: number; result?: unknown };
-export type Policy = { strict?: "subscribe" | "send" | "always"; queryOnly?: boolean; breakPoll?: boolean; refusal?: { status: number; body: string } };
+export type Policy = { strict?: "subscribe" | "send" | "always"; queryOnly?: boolean; breakPoll?: boolean; noPoll?: boolean; breakEvents?: boolean; pollReply?: "network" | { status: number; body: string; afterFirst?: boolean }; refusal?: { status: number; body: string } };
 export class Relay {
   readonly seen: Seen[] = [];
   readonly accepted: string[] = [];
@@ -23,7 +23,14 @@ export class Relay {
     const label = url.searchParams.get("client") ?? "";
     let frame: Frame | undefined;
     if (!receive) { let body = ""; for await (const chunk of req) body += chunk; frame = JSON.parse(body) as Frame; }
-    this.seen.push({ method: receive ? "receive" : frame?.method ?? "", label, subscriber: url.searchParams.get("subscriber") ?? "", authorization: req.headers.authorization, tokenInQuery: url.searchParams.has("token") });
+    this.seen.push({ method: receive ? "receive" : frame?.method ?? "", path: url.pathname, label, subscriber: url.searchParams.get("subscriber") ?? "", authorization: req.headers.authorization, tokenInQuery: url.searchParams.has("token") });
+    if (url.pathname.endsWith("/poll")) {
+      if (this.policy.noPoll) { res.writeHead(404, { "content-type": "application/json" }).end('{"error":"not_found"}'); return; }
+      if (this.policy.pollReply === "network") { req.socket.destroy(); return; }
+      if (this.policy.pollReply && (!this.policy.pollReply.afterFirst || this.seen.filter((request) => request.path.endsWith("/poll")).length > 1)) {
+        res.writeHead(this.policy.pollReply.status, { "content-type": "application/json" }).end(this.policy.pollReply.body); return;
+      }
+    }
     if (this.policy.queryOnly && url.searchParams.get("token") !== token) { res.writeHead(401).end(); return; }
     const refusal = this.policy.refusal ?? { status: 400, body: '{"error":"client_label_required","message":"Add a client label"}' };
     if (this.policy.strict === "always" || this.policy.refusal || (!label && (this.policy.strict === "subscribe" || (!receive && this.policy.strict === "send")))) {
@@ -31,6 +38,7 @@ export class Relay {
     }
     if (receive && url.pathname.endsWith("/events")) {
       res.writeHead(200, { "content-type": "text/event-stream" }); res.write(": open\n\n"); this.streams.set(res, label);
+      if (this.policy.breakEvents && !this.dropped) { this.dropped = true; setTimeout(() => res.end(), 10); }
       req.on("close", () => this.streams.delete(res)); return;
     }
     if (receive) {

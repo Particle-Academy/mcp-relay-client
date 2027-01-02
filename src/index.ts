@@ -1,7 +1,7 @@
 // mcp-relay-client — zero-install MCP client + stdio bridge for an
 // agent-integrations relay session (the protocol shipped by
 // @particle-academy/agent-integrations: POST JSON-RPC to /inbox, read the
-// host's frames from the long-poll /poll leg). Drives any app that mounts the
+// host's frames from long-poll /poll, or SSE on older relays). Drives an app with
 // relay + a MicroMcpServer — e.g. the Fancy UI Agent Playground or a site-wide
 // co-browse session.
 //
@@ -12,7 +12,7 @@
 
 import process from "node:process";
 import { relayAuthFetch } from "./relay-auth.js";
-import { RelayLabels, relayLabelFetch, requiresLabel } from "./relay-label.js";
+import { RelayLabels, relayLabelFetch, requiresLabel, isPollUnavailable } from "./relay-label.js";
 import { createInterface } from "node:readline";
 import { endpoints, type Endpoints } from "./endpoints.js";
 import {
@@ -74,8 +74,9 @@ Options / env
   --insecure        MCP_INSECURE   skip TLS verification (self-signed, local dev)
   --help -h         --version -v
 
-Sending: a frame is sent again only after HTTP 503 {"error":"relay_busy"}, the one
-answer that means it was not accepted. Any other failure is reported, never resent.
+Sending: HTTP 503 {"error":"relay_busy"} permits a resend. The exact HTTP 400
+client_label_required code permits one label negotiation and unaccepted-send retry.
+Other failures are reported, never resent.
   --send-attempts <n>    MCP_SEND_ATTEMPTS    tries per frame (default 5)
   --retry-base-ms <n>    MCP_RETRY_BASE_MS    first wait, doubling (500)
   --retry-max-ms <n>     MCP_RETRY_MAX_MS     longest wait (10000)
@@ -97,6 +98,9 @@ const print = (text: string): Promise<void> => new Promise((done) => process.std
 
 type PollPayload = { subscriber?: string; frames?: Array<Frame | string> };
 class LabelRefused extends Error {}
+class PollUnavailable extends Error {}
+type ReceiveMode = { mode: "undecided" | "poll" | "events" };
+type ReceiveConnection = PollPayload & { events?: Response };
 
 async function pollOnce(url: string, subscriber: string, wait: number, signal: AbortSignal, headers: Record<string, string>, request: typeof fetch): Promise<PollPayload> {
   const suffix = `${url}&wait=${wait}${subscriber ? `&subscriber=${encodeURIComponent(subscriber)}` : ""}`;
@@ -104,6 +108,7 @@ async function pollOnce(url: string, subscriber: string, wait: number, signal: A
   if (!res.ok) {
     const why = hint(res.status);
     if (await requiresLabel(res)) throw new LabelRefused(`refused the receive leg (HTTP ${res.status})`);
+    if (await isPollUnavailable(res)) throw new PollUnavailable("refused the receive leg (HTTP 404)");
     throw new Error(`refused the receive leg (HTTP ${res.status})${why ? `: ${why}` : ""}`);
   }
   return (await res.json()) as PollPayload;
@@ -112,6 +117,51 @@ async function pollOnce(url: string, subscriber: string, wait: number, signal: A
 /** The receive leg is open once the relay has given us a subscriber. */
 function openPoll(url: string, limits: Limits, signal: AbortSignal, headers: Record<string, string>, request: typeof fetch): Promise<PollPayload> {
   return pollOnce(url, "", 0, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1000, limits.openTimeoutMs))]), headers, request);
+}
+
+/** Select once: only an initial, exact missing-poll response permits SSE. */
+async function openReceive(ep: Endpoints, limits: Limits, signal: AbortSignal, request: typeof fetch, choice: ReceiveMode): Promise<ReceiveConnection> {
+  if (choice.mode !== "events") {
+    try {
+      const first = await openPoll(ep.poll, limits, signal, ep.headers, request);
+      choice.mode = "poll"; return first;
+    } catch (error) {
+      if (choice.mode !== "undecided" || !(error instanceof PollUnavailable)) throw error;
+      choice.mode = "events";
+    }
+  }
+  // The deadline covers opening, not the lifetime of a healthy event stream.
+  const opening = new AbortController();
+  const deadline = setTimeout(() => opening.abort(), Math.max(1000, limits.openTimeoutMs));
+  try {
+    const response = await request(ep.events, {
+      signal: AbortSignal.any([signal, opening.signal]), redirect: "manual",
+      headers: { ...ep.headers, accept: "text/event-stream", "cache-control": "no-cache" },
+    });
+    if (!response.ok) {
+      if (await requiresLabel(response)) throw new LabelRefused(`refused the receive leg (HTTP ${response.status})`);
+      throw new Error(`refused the receive leg (HTTP ${response.status})`);
+    }
+    if (!response.body) throw new Error("the relay sent no event stream");
+    return { events: response };
+  } finally { clearTimeout(deadline); }
+}
+
+async function readReceive(ep: Endpoints, connection: ReceiveConnection, onFrame: (frame: Frame) => void, signal: AbortSignal, request: typeof fetch): Promise<void> {
+  if (!connection.events) return readPoll(ep.poll, connection.subscriber ?? "", onFrame, signal, ep.headers, request);
+  const reader = connection.events.body!.getReader(); const decoder = new TextDecoder(); let buffer = "";
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read(); if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let separator: RegExpExecArray | null;
+      while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+        const block = buffer.slice(0, separator.index); buffer = buffer.slice(separator.index + separator[0].length);
+        const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (data) framesOf({ frames: [data] }).forEach(onFrame);
+      }
+    }
+  } finally { void reader.cancel().catch(() => {}); }
 }
 
 /** The JSON-RPC frames of a poll. Anything else is dropped: stdout carries JSON-RPC only. */
@@ -157,6 +207,7 @@ async function readPoll(
  */
 async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch, labels: RelayLabels): Promise<void> {
   const ac = new AbortController();
+  const receiveMode: ReceiveMode = { mode: "undecided" };
   let closing = false;
   const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
   const key = (id: unknown) => JSON.stringify(id);
@@ -196,13 +247,13 @@ async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch, labe
       receiverAbort = new AbortController();
       const signal = AbortSignal.any([ac.signal, receiverAbort.signal]);
       try {
-        const first = await openPoll(ep.poll, limits, signal, ep.headers, request);
+        const first = await openReceive(ep, limits, signal, request, receiveMode);
         framesOf(first).forEach(receive);
         attempt = 0;
         isOpen = true;
         opened();
         relabelOpened?.resolve(); relabelOpened = undefined;
-        await readPoll(ep.poll, first.subscriber ?? "", receive, signal, ep.headers, request);
+        await readReceive(ep, first, receive, signal, request);
       } catch (e) {
         if (closing) return;
         if (signal.aborted && relabelOpened) continue;
@@ -304,6 +355,7 @@ async function bridge(ep: Endpoints, limits: Limits, request: typeof fetch, labe
 /** One-shot request/response over the relay (tools | call | send). */
 async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[], httpRequest: typeof fetch, labels: RelayLabels): Promise<void> {
   const ac = new AbortController();
+  const receiveMode: ReceiveMode = { mode: "undecided" };
   const pending = new Map<number | string, (f: Frame) => void>();
 
   const receive = (frame: Frame) => {
@@ -335,9 +387,9 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
   const connect = async () => {
     receiverAbort?.abort(); receiverAbort = new AbortController();
     const signal = AbortSignal.any([ac.signal, receiverAbort.signal]);
-    const opened = await openPoll(ep.poll, limits, signal, ep.headers, httpRequest);
+    const opened = await openReceive(ep, limits, signal, httpRequest, receiveMode);
     framesOf(opened).forEach(receive);
-    void readPoll(ep.poll, opened.subscriber ?? "", receive, signal, ep.headers, httpRequest)
+    void readReceive(ep, opened, receive, signal, httpRequest)
       .catch((error) => { if (!signal.aborted) log(reasonOf(error)); });
   };
   labels.reconnect = connect;
@@ -422,18 +474,18 @@ async function command(ep: Endpoints, limits: Limits, cmd: string, rest: string[
 /** Stream every frame the host emits (debugging / observing). */
 async function watch(ep: Endpoints, limits: Limits, request: typeof fetch): Promise<void> {
   const ac = new AbortController();
+  const receiveMode: ReceiveMode = { mode: "undecided" };
   process.stderr.write(`mcp-relay-client: watching session ${ep.session} (Ctrl-C to stop)\n`);
   process.on("SIGINT", () => {
     ac.abort();
     process.exit(0);
   });
-  const opened = await openPoll(ep.poll, limits, ac.signal, ep.headers, request);
-  await readPoll(
-    ep.poll,
-    opened.subscriber ?? "",
+  const opened = await openReceive(ep, limits, ac.signal, request, receiveMode);
+  await readReceive(
+    ep,
+    opened,
     (frame) => process.stdout.write(JSON.stringify(frame) + "\n"),
     ac.signal,
-    ep.headers,
     request,
   );
 }

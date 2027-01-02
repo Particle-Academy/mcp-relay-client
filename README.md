@@ -120,6 +120,8 @@ also accepts `--client-label <label|auto>`. Every send and receive uses that
 label, including reconnects; nothing is stored and no machine or user name is
 used. A new process with `auto` gets a new label. Use a stable manual label to
 resume the same channel, and different labels for independent clients.
+Labels provide no private-reply protection on 0.36.1 or 0.73.0; leave them
+unset on those versions.
 
 To keep replies private, update the relay, then enable its `requireClientLabel`
 option. When that relay returns HTTP 400 with the exact top-level code
@@ -133,6 +135,16 @@ existing explicit `MCP_ALLOW_QUERY_FALLBACK=1` option.
 
 A label separates channels; it does not authenticate a person. Anyone with
 the session token can choose any label. Share tokens only with trusted clients.
+
+### Receive transport on older relays
+
+The CLI prefers long polling. If its first poll returns HTTP 404 with exactly
+`{"error":"not_found"}`, it uses `/events` instead and remembers that choice
+for the process, including reconnects. This supports the kit 0.4 relays that
+have only SSE. Header or explicit query authentication and the routing label
+stay the same. A 404 after any successful poll is an error; other refusals and
+network failures never select SSE. A query-only relay still requires
+`MCP_ALLOW_QUERY_FALLBACK=1`.
 
 ## Commands
 

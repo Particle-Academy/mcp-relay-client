@@ -383,8 +383,8 @@ for (const client of CLIENTS) {
       expect(out.code).toBe(1);
     }, 60_000);
 
-    // The library receives by long-poll, whose first answer comes at once. With
-    // none there is no receive leg, so it stops instead (see below).
+    // The CLI deliberately sends nothing if its receive leg did not open;
+    // this warning-and-send contract belongs only to the standalone clients.
     it.skipIf(client.name === LIBRARY)("sends anyway once MCP_OPEN_TIMEOUT_MS has passed, and says so", async () => {
       const { relay, out } = await scenario(client, () => ({ status: 500 }), undefined, { MCP_OPEN_TIMEOUT_MS: "1200" }, { delayMs: 8000 });
 

@@ -134,7 +134,7 @@ func hint(status int) string {
 	case 403:
 		return "the relay rejected the token; the session link may have expired"
 	case 404:
-		return "no such session; check the session id in the link"
+		return "the relay answered not found; check the relay path and session id"
 	}
 	return ""
 }

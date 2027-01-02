@@ -12,6 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The command-line client also works with relays that have no long-poll address (kit 0.4).
+  It selects SSE only after an initial poll returns HTTP 404 with exactly
+  `{"error":"not_found"}`, keeps the same authentication and label, and
+  remembers the transport across reconnects. A later 404 after a successful
+  poll stays an error. Other refusals and network faults never select SSE.
+  A 404 diagnostic reports what the relay answered, without assuming the
+  session is missing.
+
 ### Security
 
 - All five clients can use `MCP_CLIENT_LABEL` (a manual value or `auto`) on

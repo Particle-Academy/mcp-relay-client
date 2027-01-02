@@ -72,7 +72,7 @@ export const methodOf = (frame: Frame | Frame[]): string =>
 export function hint(status: number): string {
   if (status === 401) return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance";
   if (status === 403) return "the relay rejected the token; the session link may have expired";
-  if (status === 404) return "no such session; check the session id in the link";
+  if (status === 404) return "the relay answered not found; check the relay path and session id";
   return "";
 }
 

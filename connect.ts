@@ -61,23 +61,35 @@ function randomLabel(): string {
   return "client-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function requiresLabel(response: Response): Promise<boolean> {
-  if (response.status !== 400 || !response.body) return false;
+async function refusalBody(response: Response): Promise<unknown> {
+  if (!response.body) return undefined;
   const reader = response.clone().body!.getReader();
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
-      size += value.length; if (size > 16384) return false;
+      size += value.length; if (size > 16384) return undefined;
       chunks.push(value);
     }
     const bytes = new Uint8Array(size); let at = 0;
     for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    return body !== null && typeof body === "object" && !Array.isArray(body)
-      && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "client_label_required";
-  } catch { return false; }
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch { return undefined; }
   finally { void reader.cancel().catch(() => {}); }
+}
+
+async function requiresLabel(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  const body = await refusalBody(response);
+  return body !== null && typeof body === "object" && !Array.isArray(body)
+    && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "client_label_required";
+}
+
+async function isPollUnavailable(response: Response): Promise<boolean> {
+  if (response.status !== 404) return false;
+  const body = await refusalBody(response);
+  return body !== null && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1
+    && Object.hasOwn(body, "error") && (body as { error?: unknown }).error === "not_found";
 }
 
 /** Only the new relay's exact refusal proves that a labelled retry is safe. */
@@ -135,7 +147,7 @@ function retryAfterMs(value: string | null): number {
 function hint(status: number): string {
   if (status === 401) return "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance";
   if (status === 403) return "the relay rejected the token; the session link may have expired";
-  if (status === 404) return "no such session; check the session id in the link";
+  if (status === 404) return "the relay answered not found; check the relay path and session id";
   return "";
 }
 

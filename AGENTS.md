@@ -56,6 +56,11 @@ served by `@particle-academy/agent-integrations`.
   storage or machine/user names. Update agent-integrations to 0.74.0 (or 0.36.2
   on the 0.4 line) first; then enable `requireClientLabel` on the relay for
   private replies. Labels are routing, not authentication.
+- **Older receive transports:** the CLI uses SSE when its first poll returns
+  exactly HTTP 404 `{"error":"not_found"}`. It remembers SSE for the run;
+  a later 404 after a successful poll never switches transports. Authentication
+  state and labels are kept. Labels offer no private-reply protection on
+  0.36.1 or 0.73.0; leave them unset there.
 - **Limits:** `MCP_SEND_ATTEMPTS` (5), `MCP_RETRY_BASE_MS` (500),
   `MCP_RETRY_MAX_MS` (10000), `MCP_SEND_TIMEOUT_MS` (30000),
   `MCP_OPEN_TIMEOUT_MS` (10000) and, for the bridge, `MCP_SEND_QUEUE` (1000). The

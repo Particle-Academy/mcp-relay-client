@@ -59,14 +59,35 @@ describe("stdio label lifecycle", () => {
     expect(relay.seen[0]?.label).toMatch(/^client-[a-f0-9]{32}$/);
     expect(relay.accepted).toEqual(["initialize", "notifications/initialized", "tools/list"]);
   }, 20_000);
+  it("remembers an unsupported poll address across SSE reconnects", async () => {
+    const { relay, result } = await bridge({ noPoll: true, breakEvents: true }, "auto", true);
+    expect(result.code, result.stderr).toBe(0); expect(result.frames.map((frame) => frame.id)).toEqual([1, 2]);
+    expect(relay.seen.filter((request) => request.path.endsWith("/poll"))).toHaveLength(1);
+    expect(relay.seen.filter((request) => request.path.endsWith("/events")).length).toBeGreaterThanOrEqual(2);
+    expect(new Set(relay.seen.map((request) => request.label)).size).toBe(1);
+  }, 20_000);
+  it("never switches to SSE on a reconnect after a poll already succeeded", async () => {
+    const relay = new Relay({ pollReply: { status: 404, body: '{"error":"not_found"}', afterFirst: true } }); await relay.listen();
+    try {
+      const output = await new Promise<string>((done, reject) => {
+        const child = spawn(process.execPath, [...entry, relay.url()], { cwd: root, stdio: ["pipe", "ignore", "pipe"], env: { ...process.env, MCP_CLIENT_LABEL: "auto" } });
+        let stderr = ""; const deadline = setTimeout(() => { child.kill(); reject(new Error("404 reconnect did not settle")); }, 5000);
+        const observe = setInterval(() => { if (relay.seen.some((request) => request.path.endsWith("/events"))) child.stdin.end(); }, 10);
+        child.stderr.on("data", (chunk) => { stderr += String(chunk); if ((stderr.match(/HTTP 404/g) ?? []).length >= 2) child.stdin.end(); });
+        child.on("error", reject); child.on("exit", () => { clearTimeout(deadline); clearInterval(observe); done(stderr); });
+      });
+      expect(output).toContain("404"); expect(relay.accepted).toEqual([]);
+      expect(relay.seen.every((request) => request.path.endsWith("/poll"))).toBe(true);
+    } finally { await relay.close(); }
+  }, 10_000);
 });
 
 describe("CLI label option", () => {
-  async function run(flags: string[]) {
-    const relay = new Relay(); await relay.listen();
+  async function run(flags: string[], policy: Policy = {}, command = "tools", label = "environment-label") {
+    const relay = new Relay(policy); await relay.listen();
     try {
-      const out = await new Promise<{ code: number | string | undefined; stderr: string }>((done) => execFile(process.execPath, [...entry, relay.url(), "tools", ...flags], {
-        cwd: root, encoding: "utf8", timeout: 10_000, env: { ...process.env, MCP_CLIENT_LABEL: "environment-label" },
+      const out = await new Promise<{ code: number | string | undefined; stderr: string }>((done) => execFile(process.execPath, [...entry, relay.url(), command, ...flags], {
+        cwd: root, encoding: "utf8", timeout: 10_000, env: { ...process.env, MCP_CLIENT_LABEL: label, MCP_ALLOW_QUERY_FALLBACK: "" },
       }, (error, _stdout, stderr) => done({ code: error ? error.code : 0, stderr })));
       return { relay, out };
     } finally { await relay.close(); }
@@ -78,5 +99,40 @@ describe("CLI label option", () => {
   it("refuses a missing option value before opening the relay", async () => {
     const { relay, out } = await run(["--client-label"]);
     expect(out.code).not.toBe(0); expect(out.stderr).toContain("--client-label"); expect(relay.seen).toEqual([]);
+  });
+  it("uses SSE only after the initial poll reports the exact missing route", async () => {
+    const { relay, out } = await run([], { noPoll: true });
+    expect(out.code, out.stderr).toBe(0); expect(relay.accepted).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+    expect(relay.seen.filter((request) => request.path.endsWith("/poll"))).toHaveLength(1);
+    expect(relay.seen.every((request) => request.label === "environment-label")).toBe(true);
+  });
+  it("negotiates the label on the SSE leg of a strict maintenance relay", async () => {
+    const { relay, out } = await run([], { noPoll: true, strict: "subscribe" }, "tools", "");
+    expect(out.code, out.stderr).toBe(0); expect(relay.refused).toBe(1);
+    expect(relay.seen.filter((request) => request.path.endsWith("/poll"))).toHaveLength(1);
+    expect(new Set(relay.seen.filter((request) => request.label).map((request) => request.label)).size).toBe(1);
+  });
+  it.each([
+    { status: 401, body: '{"error":"not_found"}' },
+    { status: 403, body: '{"error":"not_found"}' },
+    { status: 410, body: '{"error":"not_found"}' },
+    { status: 500, body: '{"error":"not_found"}' },
+    { status: 503, body: '{"error":"not_found"}' },
+    { status: 404, body: '{"error":"session_gone"}' },
+    { status: 404, body: '{"upstream":{"error":"not_found"}}' },
+    { status: 404, body: '{"error":"not_found","message":"other response"}' },
+  ])("does not choose SSE after another poll refusal: %j", async (pollReply) => {
+    const { relay, out } = await run([], { pollReply });
+    expect(out.code).not.toBe(0); expect(relay.seen.every((request) => request.path.endsWith("/poll"))).toBe(true);
+    if (pollReply.status === 404) { expect(out.stderr).toContain("404"); expect(out.stderr).not.toContain("no such session"); }
+  });
+  it("keeps a later missing poll response as an error after a successful poll", async () => {
+    const { relay, out } = await run([], { pollReply: { status: 404, body: '{"error":"not_found"}', afterFirst: true } }, "watch");
+    expect(out.code).not.toBe(0); expect(out.stderr).toContain("404"); expect(out.stderr).not.toContain("no such session");
+    expect(relay.seen.every((request) => request.path.endsWith("/poll"))).toBe(true);
+  });
+  it("does not choose SSE after a poll network fault", async () => {
+    const { relay, out } = await run([], { pollReply: "network" });
+    expect(out.code).not.toBe(0); expect(relay.seen.every((request) => request.path.endsWith("/poll"))).toBe(true);
   });
 });

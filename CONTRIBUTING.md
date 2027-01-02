@@ -54,6 +54,9 @@ sending lands in all five together. The CLI's half is `src/relay-sender.ts`.
   second delivery, so every client turns those off.
 - Each client opens the receive leg before the first POST: the single-file ones
   wait for the SSE response headers, the CLI for its first long-poll answer.
+  The CLI may choose SSE only on the first poll's exact HTTP 404
+  `{"error":"not_found"}`. That choice persists; a successful poll prevents
+  a later 404 from switching the transport.
 - The bridge's stdout carries JSON-RPC and nothing else, and a request gets one
   answer: its reply or our error, never both.
 - Never print a URL in an error. It carries the token.

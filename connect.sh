@@ -206,7 +206,7 @@ hint() { # $1=HTTP status — what it usually means
   case "$1" in
     401) echo "the relay rejected the token; the session link may have expired, or the relay may be too old. Legacy relays need MCP_ALLOW_QUERY_FALLBACK=1; it cannot override a Bearer challenge or prior header acceptance" ;;
     403) echo "the relay rejected the token; the session link may have expired" ;;
-    404) echo "no such session; check the session id in the link" ;;
+    404) echo "the relay answered not found; check the relay path and session id" ;;
   esac
 }
 
